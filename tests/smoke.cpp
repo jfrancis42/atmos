@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jeff Francis, N0GQ
+//
+// hf-channel-sim compile + smoke test: exercises every module together and asserts basic sanity
+// (the channel runs, produces finite output, and actually perturbs a clean signal). This is a
+// correctness smoke test, not an accuracy validation — see the README accuracy gate for that.
+//
+// Build:  g++ -std=c++17 -O2 -I ../include smoke.cpp -o smoke   (or `make`)
+// Run:    ./smoke      (exit 0 = pass)
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+#include "hfsim/hfnoise.hpp"
+#include "hfsim/hfinterf.hpp"
+#include "hfsim/hffade.hpp"
+#include "hfsim/hffront.hpp"
+#include "hfsim/hfchan.hpp"
+
+namespace {
+
+constexpr double kFs = 9600.0;
+
+std::vector<float> tone(size_t n, double hz)
+{
+	std::vector<float> x(n);
+	for (size_t i = 0; i < n; i++) x[i] = float(std::sin(2.0 * M_PI * hz * double(i) / kFs));
+	return x;
+}
+
+bool all_finite(const std::vector<float> &x)
+{
+	for (float v : x) if (!std::isfinite(v)) return false;
+	return true;
+}
+
+double rms(const std::vector<float> &x)
+{
+	double p = 0; for (float v : x) p += double(v) * double(v);
+	return std::sqrt(p / double(x.size() ? x.size() : 1));
+}
+
+int failures = 0;
+void check(bool ok, const char *what)
+{
+	std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what);
+	if (!ok) failures++;
+}
+
+}  // namespace
+
+int main()
+{
+	std::mt19937_64 rng(42);
+
+	// 1) ImpulsiveNoise + NoiseFloor
+	{
+		hfsim::ImpulsiveNoise imp(0.05, 200.0);
+		std::vector<float> x(4096, 0.f);
+		imp.add(x, 1.0, rng);
+		check(all_finite(x) && rms(x) > 0.0, "ImpulsiveNoise.add produces finite nonzero noise");
+		double fam = hfsim::NoiseFloor::fam_db(7.0, hfsim::NoiseFloor::Residential);
+		double pr = hfsim::NoiseFloor::power_ratio(7.0, hfsim::NoiseFloor::Business);
+		check(std::isfinite(fam) && pr > 1.0, "NoiseFloor fam_db / power_ratio (Business noisier than QuietRural)");
+	}
+
+	// 2) Interference: CW / comb / sweep
+	{
+		auto x = tone(8192, 1000.0);
+		double r0 = rms(x);
+		hfsim::CwCarrier{1500.0, 0.3}.add(x, kFs);
+		hfsim::PowerlineComb{}.add(x, kFs);
+		hfsim::SweepingCarrier{}.add(x, kFs);
+		check(all_finite(x) && rms(x) > r0, "CwCarrier + PowerlineComb + SweepingCarrier add energy");
+	}
+
+	// 3) Propagation (all presets) + extra dynamics
+	{
+		for (auto presetfn : {hfsim::Propagation::good, hfsim::Propagation::moderate,
+		                      hfsim::Propagation::poor, hfsim::Propagation::flutter,
+		                      hfsim::Propagation::nvis}) {
+			auto x = tone(8192, 1000.0);
+			hfsim::Propagation p;
+			p.fs = kFs;
+			p.paths = presetfn(kFs);
+			p.doppler_shift_hz = 1.5;
+			p.doppler_drift_hz_s = 0.2;
+			p.tid_depth_hz = 0.5; p.tid_period_s = 10.0;
+			p.faraday_rate_hz = 0.2;
+			p.scatter_delay = 0.001; p.scatter_doppler_hz = 20.0; p.scatter_amp = 0.2;
+			p.fade_events.push_back({0.1, 0.05, 20.0});
+			p.apply(x, rng);
+			check(all_finite(x), "Propagation preset applies, output finite");
+		}
+	}
+
+	// 4) RX front-end
+	{
+		auto x = tone(8192, 1000.0);
+		hfsim::SsbFilter{}.apply(x);
+		hfsim::Agc{}.apply(x);
+		hfsim::clip(x, 0.9);
+		hfsim::intermod(x, 0.05);
+		check(all_finite(x), "SsbFilter + Agc + clip + intermod apply, output finite");
+	}
+
+	// 5) Composite Channel + every named preset
+	{
+		std::vector<std::pair<const char *, hfsim::Channel>> scenarios = {
+			{"quiet_rural", hfsim::Channel::quiet_rural(kFs)},
+			{"residential", hfsim::Channel::residential(kFs)},
+			{"noisy_urban", hfsim::Channel::noisy_urban(kFs)},
+			{"polar_flutter", hfsim::Channel::polar_flutter(kFs)},
+			{"nvis_nearby_storm", hfsim::Channel::nvis_nearby_storm(kFs)},
+		};
+		for (auto &s : scenarios) {
+			auto clean = tone(8192, 1000.0);
+			auto y = clean;
+			s.second.apply(y, rng);
+			bool perturbed = false;
+			for (size_t i = 0; i < y.size(); i++) if (std::fabs(y[i] - clean[i]) > 1e-6) { perturbed = true; break; }
+			char msg[128];
+			std::snprintf(msg, sizeof msg, "Channel preset '%s' runs, finite, perturbs signal", s.first);
+			check(all_finite(y) && perturbed, msg);
+		}
+	}
+
+	// 6) Record-and-replay hook + non-reciprocity (two independent instances)
+	{
+		hfsim::Channel fwd = hfsim::Channel::residential(kFs);
+		hfsim::Channel rev = hfsim::Channel::noisy_urban(kFs);   // ACK path worse than data path
+		std::vector<float> rec(2048);
+		for (size_t i = 0; i < rec.size(); i++) rec[i] = float(0.1 * std::sin(0.05 * double(i)));
+		fwd.recorded_noise = rec;
+		fwd.snr_db = 12;
+		auto a = tone(8192, 1000.0), b = tone(8192, 1000.0);
+		fwd.apply(a, rng);
+		rev.apply(b, rng);
+		check(all_finite(a) && all_finite(b), "record-and-replay + independent fwd/return channels");
+	}
+
+	std::printf("\n%s (%d failure%s)\n", failures ? "SMOKE TEST FAILED" : "SMOKE TEST PASSED",
+	            failures, failures == 1 ? "" : "s");
+	return failures ? 1 : 0;
+}

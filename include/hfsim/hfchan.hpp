@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jeff Francis, N0GQ
+//
+// hfsim::Channel — the composite realistic HF channel: propagation/fading + interference + noise (floor +
+// impulsive) + RX front-end, applied to a real passband waveform in the physical order. The top of the
+// future standalone realistic-HF-sim project; self-contained (std-only + the sibling hfsim headers).
+//
+// Order (TX -> antenna -> RX): 1) propagation (multipath fade, Doppler shift, polarization, fade events,
+// scatter); 2) add interference (CW / comb / sweep — other transmitters at the antenna); 3) add noise
+// (AWGN background at the P.372-scaled floor + impulsive QRN); 4) RX front-end (SSB filter + group delay,
+// intermod, clip/overload, AGC).  NON-RECIPROCITY: model the forward and return links as TWO independent
+// Channel instances (different seeds/params) — critical for honest ARQ testing (the ACK path can be worse).
+// RECORD-AND-REPLAY: set `recorded_noise` to a real off-air capture to inject ground-truth noise/QRM.
+#pragma once
+#include <cmath>
+#include <random>
+#include <vector>
+#include "hfsim/hffade.hpp"
+#include "hfsim/hfnoise.hpp"
+#include "hfsim/hfinterf.hpp"
+#include "hfsim/hffront.hpp"
+
+namespace hfsim {
+
+struct Channel {
+	double fs = 9600, ref_hz = 3000;
+	double snr_db = 99;                 // AWGN S/N in ref_hz (>=90 => no synthetic AWGN)
+	double floor_ratio = 1.0;           // extra background-power factor (e.g. NoiseFloor::power_ratio)
+
+	Propagation prop;                   // multipath/fade/Doppler/polarization/events/scatter
+	ImpulsiveNoise impulse;             // QRN (eps=0 => none)
+	std::vector<CwCarrier> cw;          // in-band carriers / tuner-uppers
+	std::vector<PowerlineComb> comb;    // PLC / mains-harmonic combs
+	std::vector<SweepingCarrier> sweep; // OTH radar / ionosonde sweeps
+	SsbFilter ssb; bool use_ssb = false;
+	Agc agc; bool use_agc = false;
+	double clip_lim = 0;                // 0 => no clipping
+	double intermod_k = 0;              // 0 => linear front-end
+	std::vector<float> recorded_noise;  // real off-air capture to inject (empty => synthetic only)
+
+	// mean power over signal-present (nonzero) samples, decode_equiv/channel.hpp convention
+	static double sig_power(const std::vector<float> &y) {
+		double p = 0; long n = 0; for (float v : y) if (v != 0.f) { p += double(v) * double(v); n++; }
+		return n ? p / double(n) : 1e5;
+	}
+
+	void apply(std::vector<float> &y, std::mt19937_64 &r) const {
+		// 1) propagation
+		prop.apply(y, r);
+		// 2) interference (at the antenna, before the noise floor)
+		for (auto &c : cw) c.add(y, fs);
+		for (auto &c : comb) c.add(y, fs);
+		for (auto &s : sweep) s.add(y, fs);
+		// 3) noise: AWGN floor (+ P.372 scaling) and impulsive QRN
+		if (snr_db < 90) {
+			const double ps = sig_power(y);
+			const double sigma = std::sqrt(ps * (fs / 2) / ref_hz * std::pow(10.0, -snr_db / 10.0) * floor_ratio);
+			std::normal_distribution<double> g(0.0, 1.0);
+			std::uniform_real_distribution<double> u(0.0, 1.0);
+			for (auto &v : y) {
+				double var = sigma * sigma * (u(r) < impulse.eps ? (1.0 + impulse.gamma) : 1.0);  // AWGN + QRN in one draw
+				v += float(std::sqrt(var) * g(r));
+			}
+		}
+		// 3b) record-and-replay: inject a real captured noise/QRM segment (scaled to the floor)
+		if (!recorded_noise.empty()) {
+			const double ps = sig_power(y);
+			double rp = 0; for (float v : recorded_noise) rp += double(v) * v; rp = rp / double(recorded_noise.size()) + 1e-12;
+			const double scale = std::sqrt(ps / rp * (fs / 2) / ref_hz * std::pow(10.0, -snr_db / 10.0));
+			for (size_t i = 0; i < y.size(); i++) y[i] += float(scale * recorded_noise[i % recorded_noise.size()]);
+		}
+		// 4) RX front-end
+		if (intermod_k > 0) intermod(y, intermod_k);
+		if (clip_lim > 0) clip(y, clip_lim);
+		if (use_ssb) ssb.apply(y);
+		if (use_agc) agc.apply(y);
+	}
+
+	// --- Named scenario presets -------------------------------------------------------------------------
+	// Convenience starting points for common conditions. Each sets both Channel::fs and Propagation::fs to
+	// the supplied working sample rate, picks a P.372-scaled floor (floor_ratio) for a representative band,
+	// and wires up plausible fading / interference / QRN. These are REASONABLE DEFAULTS FOR STRESS-TESTING,
+	// not calibrated to any measured path — tune the returned Channel's knobs, and see the README accuracy
+	// gate before trusting the numbers. Reference band for floor_ratio is QuietRural at the same frequency.
+
+	// Quiet rural QTH, good propagation: low floor, mild Watterson fade, no man-made QRM, no impulses.
+	static Channel quiet_rural(double fs = 9600) {
+		Channel c; c.fs = fs; c.prop.fs = fs;
+		c.snr_db = 20;
+		c.floor_ratio = NoiseFloor::power_ratio(7.0, NoiseFloor::QuietRural);
+		c.prop.paths = Propagation::good(fs);
+		c.impulse = ImpulsiveNoise(0.0, 0.0);   // no impulsive QRN
+		return c;
+	}
+
+	// Typical residential QTH: moderate floor, moderate fade, a powerline/PLC comb, light impulsive QRN.
+	static Channel residential(double fs = 9600) {
+		Channel c; c.fs = fs; c.prop.fs = fs;
+		c.snr_db = 10;
+		c.floor_ratio = NoiseFloor::power_ratio(7.0, NoiseFloor::Residential);
+		c.prop.paths = Propagation::moderate(fs);
+		c.impulse = ImpulsiveNoise(0.01, 100.0);
+		c.comb.push_back(PowerlineComb{});      // mains-harmonic / PLC buzz
+		return c;
+	}
+
+	// Noisy urban QTH: high floor, poor fade, strong comb + a tuner-upper carrier, heavy QRN, front-end stress.
+	static Channel noisy_urban(double fs = 9600) {
+		Channel c; c.fs = fs; c.prop.fs = fs;
+		c.snr_db = 3;
+		c.floor_ratio = NoiseFloor::power_ratio(7.0, NoiseFloor::Business);
+		c.prop.paths = Propagation::poor(fs);
+		c.impulse = ImpulsiveNoise(0.05, 300.0);
+		PowerlineComb pc; pc.amp = 0.5; c.comb.push_back(pc);
+		c.cw.push_back(CwCarrier{1500.0, 0.3}); // idling/tuner-upper carrier in the passband
+		c.intermod_k = 0.05;                    // front-end IMD from strong in-band signals
+		c.clip_lim = 8.0;                       // front-end overloads and clips on the strong QRN
+		return c;
+	}
+
+	// Auroral / polar / TEP flutter: fast Doppler-spread fading on a moderate (14 MHz) floor.
+	static Channel polar_flutter(double fs = 9600) {
+		Channel c; c.fs = fs; c.prop.fs = fs;
+		c.snr_db = 8;
+		c.floor_ratio = NoiseFloor::power_ratio(14.0, NoiseFloor::Rural);
+		c.prop.paths = Propagation::flutter(fs);
+		c.impulse = ImpulsiveNoise(0.005, 100.0);
+		return c;
+	}
+
+	// NVIS short-skip with a nearby thunderstorm: high-angle NVIS multipath + very heavy impulsive QRN.
+	static Channel nvis_nearby_storm(double fs = 9600) {
+		Channel c; c.fs = fs; c.prop.fs = fs;
+		c.snr_db = 6;
+		c.floor_ratio = NoiseFloor::power_ratio(3.5, NoiseFloor::Rural);
+		c.prop.paths = Propagation::nvis(fs);
+		c.impulse = ImpulsiveNoise(0.08, 800.0); // close lightning: frequent, very strong impulses
+		return c;
+	}
+};
+
+}  // namespace hfsim

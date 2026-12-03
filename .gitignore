@@ -1,0 +1,16 @@
+# Build artifacts
+build/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+
+# Example / test binaries
+examples/demo
+tests/smoke
+
+# Editor / OS cruft
+*.swp
+*~
+.DS_Store
