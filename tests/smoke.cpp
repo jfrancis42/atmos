@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jeff Francis, N0GQ
 //
-// hf-channel-sim compile + smoke test: exercises every module together and asserts basic sanity
+// atmos compile + smoke test: exercises every module together and asserts basic sanity
 // (the channel runs, produces finite output, and actually perturbs a clean signal). This is a
 // correctness smoke test, not an accuracy validation — see the README accuracy gate for that.
 //

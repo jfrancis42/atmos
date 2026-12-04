@@ -1,10 +1,17 @@
-# hf-channel-sim — a realistic HF channel simulator (C++17, header-only)
+# atmos — a realistic HF channel simulator (C++17, header-only)
 
 > **STATUS: private / pre-release.** This is a working, self-contained library, but it has **not yet
 > passed its accuracy gate** (validation against recorded real off-air HF). Treat the numbers as
 > *plausible stress conditions*, not calibrated truth, and **expect APIs and defaults to change.**
+>
+> **Renamed from `hf-channel-sim` (2026-12-04).** The C++ API (namespace `hfsim`, the `hfsim/` include
+> path) is unchanged. `atmos` is planned to grow two "flavors": (1) the local, same-host channel this
+> library already provides, used to join two radios/modems on one computer; (2) a networked server that
+> computes per-station-pair atmospheric effects from each client's lat/lon, a chosen HF frequency and GMT
+> time, and live or manual propagation inputs (SFI/MUF/…). Flavor 2 is future work — see the design notes
+> in `design/` (git-excluded).
 
-`hf-channel-sim` is a header-only, `std`-only C++17 library (namespace `hfsim`) that degrades a real
+`atmos` is a header-only, `std`-only C++17 library (namespace `hfsim`) that degrades a real
 audio-passband waveform the way a **real HF radio path** does — not the way a textbook does. You feed it
 a clean signal (a modem's transmit audio, a test tone, a recording); it returns the kind of mangled
 audio a receiver actually hears on the bands.
@@ -75,7 +82,7 @@ Header-only — nothing to build for the library itself. Add the include path an
 header (which pulls in the four effect headers):
 
 ```
-g++ -std=c++17 -I /path/to/hf-channel-sim/include your_program.cpp -o your_program
+g++ -std=c++17 -I /path/to/atmos/include your_program.cpp -o your_program
 ```
 
 ```cpp

@@ -1,4 +1,4 @@
-# hf-channel-sim smoke test build
+# atmos smoke test build
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 INCLUDE   = -I ../include

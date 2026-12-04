@@ -1,4 +1,4 @@
-# hf-channel-sim demo build
+# atmos demo build
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 INCLUDE   = -I ../include

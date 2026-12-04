@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jeff Francis, N0GQ
 //
-// hf-channel-sim demo: build an hfsim::Channel, run a few scenarios over a test tone, and print
+// atmos demo: build an hfsim::Channel, run a few scenarios over a test tone, and print
 // before/after statistics (RMS, peak, crest factor, measured in-band SNR).
 //
 // Build:  g++ -std=c++17 -O2 -I ../include demo.cpp -o demo
@@ -72,7 +72,7 @@ int main()
 {
 	std::mt19937_64 rng(1234567);
 
-	std::printf("hf-channel-sim demo  (fs=%.0f Hz, %.1f s, %.0f Hz test tone)\n", kFs, kSecs, kTone);
+	std::printf("atmos demo  (fs=%.0f Hz, %.1f s, %.0f Hz test tone)\n", kFs, kSecs, kTone);
 	std::printf("-------------------------------------------------------------------------------------------------\n");
 
 	// Clean reference (no channel effects).
