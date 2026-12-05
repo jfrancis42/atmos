@@ -1,15 +1,18 @@
 # atmos — a realistic HF channel simulator (C++17, header-only)
 
-> **STATUS: private / pre-release.** This is a working, self-contained library, but it has **not yet
+> **STATUS: pre-release.** This is a working, self-contained library, but it has **not yet
 > passed its accuracy gate** (validation against recorded real off-air HF). Treat the numbers as
 > *plausible stress conditions*, not calibrated truth, and **expect APIs and defaults to change.**
 >
 > **Renamed from `hf-channel-sim` (2026-12-04).** The C++ API (namespace `hfsim`, the `hfsim/` include
-> path) is unchanged. `atmos` is planned to grow two "flavors": (1) the local, same-host channel this
-> library already provides, used to join two radios/modems on one computer; (2) a networked server that
-> computes per-station-pair atmospheric effects from each client's lat/lon, a chosen HF frequency and GMT
-> time, and live or manual propagation inputs (SFI/MUF/…). Flavor 2 is future work — see the design notes
-> in `design/` (git-excluded).
+> path) is unchanged.
+>
+> **There is no network or multi-user functionality yet.** `atmos` is planned to grow two "flavors":
+> (1) the local, same-host channel this library already provides, which a host program uses to join two
+> radios/modems on one computer (the library itself does no audio I/O and no networking); (2) a networked
+> server that computes per-station-pair atmospheric effects from each client's lat/lon, a chosen HF
+> frequency and GMT time, and live or manual propagation inputs (SFI/MUF/…). Flavor 2 is **not
+> implemented**: there is no server, client, protocol or port in this repository. See *Roadmap* below.
 
 `atmos` is a header-only, `std`-only C++17 library (namespace `hfsim`) that degrades a real
 audio-passband waveform the way a **real HF radio path** does — not the way a textbook does. You feed it
@@ -65,6 +68,7 @@ regression. It is an **additional, higher-fidelity channel** for hardening a mod
 | Propagation / fading | `hffade.hpp` | Multipath Rayleigh fading (Watterson) with good/moderate/poor/flutter/NVIS presets; bulk + drifting + TID-modulated Doppler shift; polarization/Faraday fade; scheduled deep-fade events; scatter echo. Bundles its own FFT for the analytic signal |
 | RX front-end | `hffront.hpp` | SSB bandpass (biquad cascade with group delay); AGC dynamics; clip/overload; cubic intermod |
 | Composite channel | `hfchan.hpp` | `hfsim::Channel` applies all of the above in physical order; path non-reciprocity (use two instances); record-and-replay hook for real off-air captures; named scenario presets |
+| Streaming wrapper | `hfstream.hpp` | `hfsim::Stream` degrades a **continuous** audio stream block by block with one persistent channel realisation (no seams at block boundaries); optional Hilbert lookahead. See *Streaming a continuous link* below |
 
 Per-effect documentation — every knob, its meaning, typical range, preset values, the standard it
 approximates, and its accuracy limits — is in [`docs/`](docs/):
@@ -75,6 +79,10 @@ approximates, and its accuracy limits — is in [`docs/`](docs/):
 - [`docs/frontend.md`](docs/frontend.md) — SSB filter, AGC, clip, intermod
 - [`docs/channel.md`](docs/channel.md) — the composite `Channel`, ordering, non-reciprocity, replay
 - [`docs/presets.md`](docs/presets.md) — the named scenario presets and how they are built
+
+The `docs/` pages predate the level changes described in *Signal levels and scaling* below (preset
+`snr_db`/`floor_ratio` values, the meaning of `clip_lim` and `intermod_k`). Where they disagree, the
+headers and this README are current.
 
 ## Quick start
 
@@ -105,6 +113,61 @@ under impulsive QRN — a quick honest readout of degradation).
 cd tests && make test          # compiles smoke.cpp, exercises every module, exits 0 on pass
 ```
 
+## Streaming a continuous link: `hfsim::Stream`
+
+`Channel::apply()` is one-shot: every call rebuilds the fading taps and restarts time at `t = 0`. Calling
+it on successive blocks of a continuous signal (a modem's live audio, say) therefore puts a seam in the
+fading, Doppler, carriers and sweeps at every block boundary. `hfsim::Stream` (`hfstream.hpp`) holds one
+persistent realisation instead — fader phases, a continuous sample clock, an overlap history for the
+multipath delays and the analytic transform, sweep phase — and degrades blocks of any size with no seams.
+
+```cpp
+#include "hfsim/hfstream.hpp"
+
+hfsim::Channel ch = hfsim::Channel::residential(48000);  // configure a Channel as usual
+hfsim::Stream ab(ch, 1);       // A -> B   (copies ch; second argument is the RNG seed)
+hfsim::Stream ba(ch, 2);       // B -> A   independent realisation: the path is not reciprocal
+ab.lookahead = 256;            // optional; set BEFORE the first process() call
+ba.lookahead = 256;
+
+// for every block of audio A transmits (any size, any sample scale):
+ab.process(in, out, n);        // float *in, float *out, size_t n; out may alias in
+```
+
+- **One `Stream` per direction.** A→B and B→A are separate objects with separate seeds, so the two
+  directions fade independently, as on the air.
+- **`lookahead` (default `0`).** The analytic (Hilbert) signal is non-causal; with `lookahead = 0` the
+  newest block sits at the trailing edge of the transform and its quadrature part is wrong. That is
+  invisible with no propagation, but any fading or Doppler mixes it in as distortion about 27 dB below
+  the signal (at 64-sample blocks), whatever `snr_db` is. `lookahead = L` delays the output by `L` samples
+  and uses a Blackman-windowed FIR Hilbert transformer of half-length `L`: about 58 dB down at `L = 128`,
+  about 99 dB at `L = 256`. The default of `0` keeps the original behaviour; set it whenever fading is on
+  and the added latency is acceptable.
+- **Not applied in streaming:** the stateful RX front-end — `use_ssb` (SSB filter biquads) and `use_agc`
+  (AGC envelope) — because per-block state would pump or ring at block seams. Clip and intermod (memoryless)
+  are applied, as are multipath/fading, Doppler, Faraday, fade events, scatter, impulsive + Gaussian
+  noise and all structured interference. `recorded_noise` is not used by `Stream`.
+
+## Signal levels and scaling
+
+The channel is scale-invariant: a caller feeding ±8000-scale samples gets the same relative degradation
+as one feeding ±1. (This is a provisional dial-in; absolute calibration against a real receiver's levels
+is still to come.)
+
+- **Multipath is power-conserving.** The sum of N unit-mean-power Rayleigh paths is scaled by `1/√N`, so
+  the average signal level is preserved while the instantaneous fades still vary (batch and streaming).
+- **`snr_db` is the effective channel S/N** in `ref_hz`. The named presets set `floor_ratio = 1.0` and an
+  effective `snr_db` of 20 / 10 / 3 / 8 / 6 dB (`quiet_rural`, `residential`, `noisy_urban`,
+  `polar_flutter`, `nvis_nearby_storm`); they no longer stack a P.372 `floor_ratio` on top.
+  `NoiseFloor::power_ratio()` is still available if you want to scale `floor_ratio` yourself.
+- **`clip_lim` is in multiples of the signal RMS.** `0` means "default": 8 × RMS when a noise model is
+  active (`snr_db < 90`), no clipping otherwise — enough to stop extreme impulse spikes overflowing a
+  16-bit consumer without touching the signal on a quiet channel.
+- **`intermod_k` is normalised to the signal RMS** (the cubic term is divided by RMS²), so it is the
+  distortion at roughly RMS level, independent of input scale.
+- **Interference amplitudes** (`cw`, `comb`, `sweep`) are multiples of the signal RMS in `Stream`; in the
+  batch `Channel::apply()` path they are still absolute amplitudes (anchoring there is a to-do).
+
 ## KNOBS overview
 
 Every effect exposes plain public fields — there are no hidden parameters. The headings below are the
@@ -120,8 +183,10 @@ high-level knobs; see [`docs/`](docs/) for every field, its units, typical range
 - **Propagation** — `Propagation::paths` (multipath taps, each with `delay` + `doppler_hz`; use the
   `good/moderate/poor/flutter/nvis` path presets), `doppler_shift_hz`, `doppler_drift_hz_s`,
   `tid_depth_hz`/`tid_period_s`, `faraday_rate_hz`, `scatter_*`, and `fade_events` (`{start_s, dur_s, depth_dB}`).
-- **RX front-end** — `Channel::use_ssb` + `ssb{f_lo, f_hi, Q}`, `Channel::use_agc` + `agc{target, attack, decay}`,
-  `Channel::clip_lim` (0 ⇒ none), `Channel::intermod_k` (0 ⇒ linear).
+- **RX front-end** — `Channel::use_ssb` + `ssb{f_lo, f_hi, Q}`, `Channel::use_agc` + `agc{target, attack, decay}`
+  (both batch-only), `Channel::clip_lim` (× signal RMS; 0 ⇒ 8 × RMS when `snr_db < 90`, else none),
+  `Channel::intermod_k` (RMS-normalised; 0 ⇒ linear).
+- **Streaming** — `Stream::lookahead` (samples of added latency for an accurate Hilbert transform; default 0).
 - **Record-and-replay** — `Channel::recorded_noise` (inject a real off-air capture, scaled to the floor).
 - **Scenario presets** — `Channel::quiet_rural / residential / noisy_urban / polar_flutter /
   nvis_nearby_storm`, each a fully-configured `Channel` you can tune further.
@@ -151,7 +216,8 @@ stress-testing and design exploration, not for absolute performance claims.
 Done (library-complete, compiles and runs clean together): impulsive noise, P.372 floor level model,
 structured interference (CW/comb/sweep), full propagation (multipath/Doppler-shift/Faraday/fade-events/
 scatter + presets), RX front-end, the composite `Channel` with non-reciprocity and record-and-replay,
-and named scenario presets.
+named scenario presets, the seamless streaming wrapper `Stream` (with optional Hilbert lookahead), and
+scale-invariant levels.
 
 Still to do before a standalone public release:
 
@@ -160,6 +226,14 @@ Still to do before a standalone public release:
   measured scattering functions; burst/clustered QRN state.
 - Oscillator imperfections (phase noise, drift, dynamic frequency offset at both ends).
 - Record-and-replay capture tooling (IQ capture → `recorded_noise`).
+- `Stream`: the SSB filter and AGC in streaming form; interference-amplitude anchoring in the batch path;
+  absolute level calibration against a real receiver.
+- **Networked multi-station server ("flavor 2") — planned, not started.** A server that is given one
+  3 kHz segment somewhere in 1–30 MHz, a GMT start time and propagation inputs (SFI, MUF and the like, set
+  by hand or fetched from the web), accepts clients that register a lat/lon and a local noise category,
+  and shapes the audio of each ordered station pair with that pair's own channel. The per-sample DSP
+  would be this library unchanged; the new work is the per-pair propagation model and the network
+  protocol, neither of which is designed in detail yet.
 - A frozen public API and versioned releases.
 
 ## Provenance
