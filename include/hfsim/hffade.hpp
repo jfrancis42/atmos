@@ -76,7 +76,10 @@ struct Propagation {
 			const double t = double(i) / fs;
 			cd v = 0;
 			if (paths.empty()) v = z[i];
-			else for (size_t k = 0; k < paths.size(); k++) { long d = paths[k].delay; if (long(i) >= d) v += fad[k].at(t) * z[size_t(long(i) - d)]; }
+			else {
+				for (size_t k = 0; k < paths.size(); k++) { long d = paths[k].delay; if (long(i) >= d) v += fad[k].at(t) * z[size_t(long(i) - d)]; }
+				v *= 1.0 / std::sqrt(double(paths.size()));   // power-conserving multipath (see hfstream.hpp)
+			}
 			// scatter echo (moving reflector): delayed + its own Doppler
 			if (scatter_amp > 0) { long d = std::lround(scatter_delay * fs); if (long(i) >= d) v += scatter_amp * std::polar(1.0, 2 * M_PI * scatter_doppler_hz * t) * z[size_t(long(i) - d)]; }
 			// bulk + drifting + TID-modulated Doppler shift

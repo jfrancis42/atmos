@@ -33,6 +33,7 @@ struct Stream {
 	std::vector<float> hist;             // trailing input: max multipath delay + analytic edge guard
 	size_t guard = 0;
 	std::vector<double> swf, swph;       // per sweeping-carrier: persistent instantaneous freq + phase
+	double last_srms = 0;                // last block's signal RMS (anchors absolute components during silent gaps)
 
 	explicit Stream(const Channel &c, uint64_t seed = 0x1234) : ch(c), rng(seed) {}
 
@@ -72,7 +73,10 @@ struct Stream {
 				const double t = double(n + long(i)) / fs;
 				cd v = 0;
 				if (P.paths.empty()) v = z[wi];
-				else for (size_t k = 0; k < P.paths.size(); k++) { long d = P.paths[k].delay; if (long(wi) >= d) v += fad[k].at(t) * z[wi - size_t(d)]; }
+				else {
+					for (size_t k = 0; k < P.paths.size(); k++) { long d = P.paths[k].delay; if (long(wi) >= d) v += fad[k].at(t) * z[wi - size_t(d)]; }
+					v *= 1.0 / std::sqrt(double(P.paths.size()));   // power-conserving multipath: N unit-mean-power Rayleigh paths summed would otherwise multiply the AVERAGE signal power by N (and rail on constructive peaks). Normalising keeps the mean level — the instantaneous Rayleigh fades still vary.
+				}
 				if (P.scatter_amp > 0) { long d = std::lround(P.scatter_delay * fs); if (long(wi) >= d) v += P.scatter_amp * std::polar(1.0, 2 * M_PI * P.scatter_doppler_hz * t) * z[wi - size_t(d)]; }
 				double fsh = P.doppler_shift_hz + P.doppler_drift_hz_s * t + (P.tid_period_s > 0 ? P.tid_depth_hz * std::sin(2 * M_PI * t / P.tid_period_s) : 0.0);
 				if (fsh != 0) v *= std::polar(1.0, 2 * M_PI * fsh * t);
@@ -82,27 +86,44 @@ struct Stream {
 			}
 		}
 
-		// structured interference — continuous time / persistent phase
-		for (auto &c : ch.cw) for (size_t i = 0; i < m; i++) y[i] += float(c.amp * std::cos(2 * M_PI * c.hz * double(n + long(i)) / fs + c.phase));
-		for (auto &cb : ch.comb) { double a = cb.amp; for (double f = cb.base_hz; f <= cb.f_hi; f += cb.base_hz, a *= cb.rolloff) { if (f < cb.f_lo) continue; for (size_t i = 0; i < m; i++) y[i] += float(a * std::cos(2 * M_PI * f * double(n + long(i)) / fs)); } }
+		// Signal RMS of the propagated signal (before interference/noise). The ABSOLUTE-amplitude channel
+		// components — interference tone amplitudes and the clip/overload level — are anchored to it, so the
+		// model is SCALE-INVARIANT: a consumer feeding ±8000 samples gets the same relative channel as one
+		// feeding ±1 (the AWGN floor is already signal-relative, via its own power estimate). An amp of 0.3 thus
+		// means "0.3 x the signal RMS", and clip_lim is "that many x the signal RMS". A silent block reuses the
+		// last block's RMS so interference/overload persist through gaps. (Provisional anchoring — proper
+		// absolute calibration against a real receiver's levels is a later pass.)
+		{ double sp = 0; long sn = 0; for (float v : y) if (v != 0.f) { sp += double(v) * v; sn++; } if (sn) last_srms = std::sqrt(sp / double(sn)); }
+		const double arms = last_srms > 0 ? last_srms : 1.0;
+
+		// structured interference — amplitudes RELATIVE to the signal RMS
+		for (auto &c : ch.cw) for (size_t i = 0; i < m; i++) y[i] += float(arms * c.amp * std::cos(2 * M_PI * c.hz * double(n + long(i)) / fs + c.phase));
+		for (auto &cb : ch.comb) { double a = cb.amp; for (double f = cb.base_hz; f <= cb.f_hi; f += cb.base_hz, a *= cb.rolloff) { if (f < cb.f_lo) continue; for (size_t i = 0; i < m; i++) y[i] += float(arms * a * std::cos(2 * M_PI * f * double(n + long(i)) / fs)); } }
 		for (size_t k = 0; k < ch.sweep.size(); k++) {
 			const auto &s = ch.sweep[k];
-			for (size_t i = 0; i < m; i++) { swph[k] += 2 * M_PI * swf[k] / fs; y[i] += float(s.amp * std::cos(swph[k])); swf[k] += s.sweep_hz_per_s / fs; if (swf[k] > s.f1) swf[k] = s.f0; }
+			for (size_t i = 0; i < m; i++) { swph[k] += 2 * M_PI * swf[k] / fs; y[i] += float(arms * s.amp * std::cos(swph[k])); swf[k] += s.sweep_hz_per_s / fs; if (swf[k] > s.f1) swf[k] = s.f0; }
 		}
 
 		// noise: AWGN floor (+ P.372 scaling) and impulsive QRN — one draw per sample, continuous rng
 		if (ch.snr_db < 90) {
 			double ps = 0; long np = 0; for (float v : y) if (v != 0.f) { ps += double(v) * v; np++; }
-			ps = np ? ps / double(np) : 1e5;
+			ps = np ? ps / double(np) : (arms * arms);
 			const double sigma = std::sqrt(ps * (fs / 2) / ch.ref_hz * std::pow(10.0, -ch.snr_db / 10.0) * ch.floor_ratio);
 			std::normal_distribution<double> g(0.0, 1.0);
 			std::uniform_real_distribution<double> u(0.0, 1.0);
 			for (size_t i = 0; i < m; i++) { double var = sigma * sigma * (u(rng) < ch.impulse.eps ? (1.0 + ch.impulse.gamma) : 1.0); y[i] += float(std::sqrt(var) * g(rng)); }
 		}
 
-		// memoryless RX front-end (stateful SSB/AGC omitted in streaming v1)
-		if (ch.intermod_k > 0) for (float &v : y) v += float(ch.intermod_k * double(v) * v * v);
-		if (ch.clip_lim > 0) for (float &v : y) v = std::max(float(-ch.clip_lim), std::min(float(ch.clip_lim), v));
+		// memoryless RX front-end (stateful SSB/AGC omitted in streaming v1). Third-order IMD is SCALE-INVARIANT:
+		// the cube is normalised by the signal RMS squared, so intermod_k is the distortion at ~RMS level (a bare
+		// v*v*v exploded at a ±8000 input — it was implicitly calibrated for a unit-amplitude signal).
+		if (ch.intermod_k > 0 && arms > 0) { const double inv2 = 1.0 / (arms * arms); for (float &v : y) v += float(ch.intermod_k * double(v) * double(v) * double(v) * inv2); }
+		// Clip/overload, RELATIVE to the signal RMS. An explicit clip_lim is in RMS units; otherwise, when a
+		// noise/QRN model is active, a default of 8 x RMS (well above the signal's OFDM peaks, below a 16-bit
+		// consumer's ceiling for a signal at ~1/4 scale) guards against extreme impulse spikes overflowing the
+		// sample range like a real front-end would, without touching the signal on a quiet channel.
+		const double clip = (ch.clip_lim > 0 ? ch.clip_lim : (ch.snr_db < 90 ? 8.0 : 0.0)) * arms;
+		if (clip > 0) for (float &v : y) v = std::max(float(-clip), std::min(float(clip), v));
 
 		for (size_t i = 0; i < m; i++) out[i] = y[i];
 		n += long(m);

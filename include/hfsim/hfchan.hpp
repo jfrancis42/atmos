@@ -69,9 +69,13 @@ struct Channel {
 			const double scale = std::sqrt(ps / rp * (fs / 2) / ref_hz * std::pow(10.0, -snr_db / 10.0));
 			for (size_t i = 0; i < y.size(); i++) y[i] += float(scale * recorded_noise[i % recorded_noise.size()]);
 		}
-		// 4) RX front-end
-		if (intermod_k > 0) intermod(y, intermod_k);
-		if (clip_lim > 0) clip(y, clip_lim);
+		// 4) RX front-end. The intermod and clip levels are SCALE-INVARIANT (anchored to the signal RMS), like
+		// the streaming path Stream::process: a bare v*v*v and an absolute clip were calibrated for a
+		// unit-amplitude signal and blew up / zeroed the signal at a ±8000-scale input. (Interference-amp
+		// anchoring in this batch path is a follow-up; the streaming path is the reference calibration.)
+		double arms = 0; { long nn = 0; for (float v : y) if (v != 0.f) { arms += double(v) * v; nn++; } arms = nn ? std::sqrt(arms / double(nn)) : 1.0; } if (arms <= 0) arms = 1.0;
+		if (intermod_k > 0) { const double inv2 = 1.0 / (arms * arms); for (auto &v : y) v += float(intermod_k * double(v) * double(v) * double(v) * inv2); }
+		{ const double cl = (clip_lim > 0 ? clip_lim : (snr_db < 90 ? 8.0 : 0.0)) * arms; if (cl > 0) clip(y, cl); }
 		if (use_ssb) ssb.apply(y);
 		if (use_agc) agc.apply(y);
 	}
@@ -87,7 +91,7 @@ struct Channel {
 	static Channel quiet_rural(double fs = 9600) {
 		Channel c; c.fs = fs; c.prop.fs = fs;
 		c.snr_db = 20;
-		c.floor_ratio = NoiseFloor::power_ratio(7.0, NoiseFloor::QuietRural);
+		c.floor_ratio = 1.0;   // provisional: snr_db is the EFFECTIVE channel SNR; absolute P.372 floor modelling deferred to proper calibration
 		c.prop.paths = Propagation::good(fs);
 		c.impulse = ImpulsiveNoise(0.0, 0.0);   // no impulsive QRN
 		return c;
@@ -97,7 +101,7 @@ struct Channel {
 	static Channel residential(double fs = 9600) {
 		Channel c; c.fs = fs; c.prop.fs = fs;
 		c.snr_db = 10;
-		c.floor_ratio = NoiseFloor::power_ratio(7.0, NoiseFloor::Residential);
+		c.floor_ratio = 1.0;   // provisional: snr_db is the EFFECTIVE channel SNR; absolute P.372 floor modelling deferred to proper calibration
 		c.prop.paths = Propagation::moderate(fs);
 		c.impulse = ImpulsiveNoise(0.01, 100.0);
 		c.comb.push_back(PowerlineComb{});      // mains-harmonic / PLC buzz
@@ -108,7 +112,7 @@ struct Channel {
 	static Channel noisy_urban(double fs = 9600) {
 		Channel c; c.fs = fs; c.prop.fs = fs;
 		c.snr_db = 3;
-		c.floor_ratio = NoiseFloor::power_ratio(7.0, NoiseFloor::Business);
+		c.floor_ratio = 1.0;   // provisional: snr_db is the EFFECTIVE channel SNR; absolute P.372 floor modelling deferred to proper calibration
 		c.prop.paths = Propagation::poor(fs);
 		c.impulse = ImpulsiveNoise(0.05, 300.0);
 		PowerlineComb pc; pc.amp = 0.5; c.comb.push_back(pc);
@@ -122,7 +126,7 @@ struct Channel {
 	static Channel polar_flutter(double fs = 9600) {
 		Channel c; c.fs = fs; c.prop.fs = fs;
 		c.snr_db = 8;
-		c.floor_ratio = NoiseFloor::power_ratio(14.0, NoiseFloor::Rural);
+		c.floor_ratio = 1.0;   // provisional: snr_db is the EFFECTIVE channel SNR; absolute P.372 floor modelling deferred to proper calibration
 		c.prop.paths = Propagation::flutter(fs);
 		c.impulse = ImpulsiveNoise(0.005, 100.0);
 		return c;
@@ -132,7 +136,7 @@ struct Channel {
 	static Channel nvis_nearby_storm(double fs = 9600) {
 		Channel c; c.fs = fs; c.prop.fs = fs;
 		c.snr_db = 6;
-		c.floor_ratio = NoiseFloor::power_ratio(3.5, NoiseFloor::Rural);
+		c.floor_ratio = 1.0;   // provisional: snr_db is the EFFECTIVE channel SNR; absolute P.372 floor modelling deferred to proper calibration
 		c.prop.paths = Propagation::nvis(fs);
 		c.impulse = ImpulsiveNoise(0.08, 800.0); // close lightning: frequent, very strong impulses
 		return c;
