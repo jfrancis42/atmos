@@ -30,8 +30,18 @@ struct Stream {
 	bool inited = false;
 	long n = 0;                          // output samples emitted so far; continuous time = n/fs
 	std::vector<Fader> fad;              // one per multipath path, built once (phases persist)
-	std::vector<float> hist;             // trailing input: max multipath delay + analytic edge guard
+	std::vector<float> hist;             // trailing input: max multipath delay + analytic edge guard (+ lookahead)
 	size_t guard = 0;
+	// Lookahead (samples of added latency). The analytic (Hilbert) transform is non-causal: a sample's
+	// quadrature part needs the signal AFTER it too. With lookahead 0 the current block sits at the trailing
+	// edge of the transform window, so its quadrature part is wrong; that error is harmless with no
+	// propagation (only the real part is used) but any fading or Doppler mixes it in as signal-proportional
+	// distortion (~27 dB below the signal at 64-sample blocks) that no S/N setting can get under. A lookahead
+	// of L delays the output by L samples and gives every output sample L future samples. Set it BEFORE the
+	// first process() call. The analytic part is taken with a windowed FIR Hilbert transformer of half-length
+	// L (Blackman), which is accurate where it matters (away from DC and Nyquist), unlike a truncated FFT.
+	size_t lookahead = 0;
+	std::vector<double> hilb;            // FIR Hilbert taps h[k], k = -L..L (odd k only nonzero)
 	std::vector<double> swf, swph;       // per sweeping-carrier: persistent instantaneous freq + phase
 	double last_srms = 0;                // last block's signal RMS (anchors absolute components during silent gaps)
 
@@ -44,7 +54,16 @@ struct Stream {
 		for (auto &p : ch.prop.paths) maxd = std::max(maxd, p.delay);
 		if (ch.prop.scatter_amp > 0) maxd = std::max(maxd, long(std::lround(ch.prop.scatter_delay * ch.prop.fs)));
 		guard = size_t(maxd) + 512;      // delay reach + analytic transform edge guard
-		hist.assign(guard, 0.0f);
+		hist.assign(guard + lookahead, 0.0f);
+		if (lookahead > 0) {
+			const long L = long(lookahead);
+			hilb.assign(size_t(2 * L + 1), 0.0);
+			for (long k = -L; k <= L; k++) {
+				if (k % 2 == 0) continue;
+				const double w = 0.42 + 0.5 * std::cos(M_PI * double(k) / double(L + 1)) + 0.08 * std::cos(2 * M_PI * double(k) / double(L + 1));
+				hilb[size_t(k + L)] = 2.0 / (M_PI * double(k)) * w;
+			}
+		}
 		for (auto &p : ch.prop.paths) fad.emplace_back(rng, p.doppler_hz);
 		swf.assign(ch.sweep.size(), 0.0);
 		swph.assign(ch.sweep.size(), 0.0);
@@ -59,15 +78,30 @@ struct Stream {
 		const bool any_prop = !P.paths.empty() || P.doppler_shift_hz != 0 || P.doppler_drift_hz_s != 0 ||
 		                      P.faraday_rate_hz != 0 || P.scatter_amp != 0 || !P.fade_events.empty() || P.tid_period_s != 0;
 
-		std::vector<float> work(guard + m);
-		std::copy(hist.end() - long(guard), hist.end(), work.begin());
-		for (size_t i = 0; i < m; i++) work[guard + i] = in[i];
+		const size_t H = guard + lookahead;
+		std::vector<float> work(H + m);
+		std::copy(hist.end() - long(H), hist.end(), work.begin());
+		for (size_t i = 0; i < m; i++) work[H + i] = in[i];
+		// output sample i is work[guard + i]: `lookahead` samples behind the newest input
 
 		std::vector<float> y(m);
 		if (!any_prop) {
 			for (size_t i = 0; i < m; i++) y[i] = work[guard + i];
 		} else {
-			const auto z = analytic(work);                    // analytic signal over history+block (edge guard = history)
+			std::vector<cd> z;
+			if (lookahead == 0) z = analytic(work);           // analytic signal over history+block (edge guard = history)
+			else {
+				// FIR Hilbert with L samples of lookahead, only where it is read: the output samples and their
+				// multipath taps (guard - maxdelay .. guard + m); the rest stays 0 and is never read.
+				z.assign(work.size(), cd(0, 0));
+				const long L = long(lookahead);
+				// read range: output samples guard..guard+m-1 minus a delay of at most guard-512 => from 512
+				for (long j = std::max(L, 512L); j < long(guard + m); j++) {
+					double q = 0;
+					for (long k = 1; k <= L; k += 2) q += hilb[size_t(k + L)] * (double(work[size_t(j - k)]) - double(work[size_t(j + k)]));
+					z[size_t(j)] = cd(work[size_t(j)], q);
+				}
+			}
 			for (size_t i = 0; i < m; i++) {
 				const size_t wi = guard + i;
 				const double t = double(n + long(i)) / fs;
@@ -127,9 +161,8 @@ struct Stream {
 
 		for (size_t i = 0; i < m; i++) out[i] = y[i];
 		n += long(m);
-		// retain the last `guard` raw-input samples as history for the next block
-		if (m >= guard) { std::copy(work.end() - long(guard), work.end(), hist.begin()); }
-		else { std::rotate(hist.begin(), hist.begin() + long(m), hist.end()); std::copy(in, in + m, hist.end() - long(m)); }
+		// retain the last `guard + lookahead` raw-input samples as history for the next block
+		std::copy(work.end() - long(H), work.end(), hist.begin());
 	}
 };
 
