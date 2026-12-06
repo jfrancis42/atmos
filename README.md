@@ -175,7 +175,10 @@ high-level knobs; see [`docs/`](docs/) for every field, its units, typical range
 
 - **Noise floor / SNR** — `Channel::snr_db` (AWGN S/N in `ref_hz`; ≥ 90 disables synthetic AWGN),
   `Channel::floor_ratio` (extra background-power factor, typically from `NoiseFloor::power_ratio(f, env)`),
-  and the `NoiseFloor` environment presets (`Business … QuietRural … Galactic`).
+  and the `NoiseFloor` environment presets (`Business … QuietRural … Galactic`). The streaming channel
+  sets the floor against each block's own propagated power by default, so the noise follows a fade and
+  drops away between transmissions; `Channel::noise_ref_power` (> 0) sets it against a fixed signal
+  power instead, a constant floor as on a real band.
 - **Impulsive QRN** — `ImpulsiveNoise::eps` (impulse probability per sample, ~0.005–0.1) and `gamma`
   (impulse/background power ratio, ~100–1000+). `eps = 0` ⇒ pure AWGN.
 - **Interference** — `CwCarrier{hz, amp}`, `PowerlineComb{base_hz, f_lo, f_hi, amp, rolloff}`,

@@ -26,6 +26,9 @@ struct Channel {
 	double fs = 9600, ref_hz = 3000;
 	double snr_db = 99;                 // AWGN S/N in ref_hz (>=90 => no synthetic AWGN)
 	double floor_ratio = 1.0;           // extra background-power factor (e.g. NoiseFloor::power_ratio)
+	double noise_ref_power = 0;         // Stream: >0 = the AWGN/QRN floor is set against this signal power (a fixed,
+	                                    // continuous floor: it does not follow a fade, and it is there between
+	                                    // transmissions); 0 = against each block's own propagated power (as before)
 
 	Propagation prop;                   // multipath/fade/Doppler/polarization/events/scatter
 	ImpulsiveNoise impulse;             // QRN (eps=0 => none)

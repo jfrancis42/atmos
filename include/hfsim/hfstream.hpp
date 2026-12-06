@@ -142,6 +142,7 @@ struct Stream {
 		if (ch.snr_db < 90) {
 			double ps = 0; long np = 0; for (float v : y) if (v != 0.f) { ps += double(v) * v; np++; }
 			ps = np ? ps / double(np) : (arms * arms);
+			if (ch.noise_ref_power > 0) ps = ch.noise_ref_power;   // absolute floor (see Channel::noise_ref_power)
 			const double sigma = std::sqrt(ps * (fs / 2) / ch.ref_hz * std::pow(10.0, -ch.snr_db / 10.0) * ch.floor_ratio);
 			std::normal_distribution<double> g(0.0, 1.0);
 			std::uniform_real_distribution<double> u(0.0, 1.0);
