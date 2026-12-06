@@ -1,15 +1,22 @@
-# atmos demo build
+# atmos examples
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 INCLUDE   = -I ../include
+HEADERS   = $(wildcard ../include/hfsim/*.hpp)
+BINS      = demo proptable
 
-demo: demo.cpp $(wildcard ../include/hfsim/*.hpp)
-	$(CXX) $(CXXFLAGS) $(INCLUDE) demo.cpp -o demo
+all: $(BINS)
+
+%: %.cpp $(HEADERS)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) $< -o $@
 
 run: demo
 	./demo
 
-clean:
-	rm -f demo
+table: proptable
+	./proptable
 
-.PHONY: run clean
+clean:
+	rm -f $(BINS)
+
+.PHONY: all run table clean

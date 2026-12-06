@@ -70,6 +70,7 @@ struct NoiseFloor {
 			case Rural:      c = 67.2; d = 27.7; break;
 			case QuietRural: c = 53.6; d = 28.6; break;
 			case Galactic:   c = 52.0; d = 23.0; break;
+			default:         c = 72.5; d = 27.7; break;   // unreachable; silences -Wmaybe-uninitialized
 		}
 	}
 	// Median external noise figure Fam (dB above kTB) at f_MHz for an environment (man-made dominant on HF).

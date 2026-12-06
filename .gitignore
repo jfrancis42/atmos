@@ -9,6 +9,9 @@ build/
 # Example / test binaries
 examples/demo
 tests/smoke
+tests/hfgeo_test
+tests/hfprop_test
+examples/proptable
 
 # Editor / OS cruft
 *.swp

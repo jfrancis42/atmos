@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jeff Francis, N0GQ
 //
-// hfgeo.hpp (atmos flavor-2 WIP, git-excluded under design/): the GEOMETRY that per-station-pair HF
+// hfgeo.hpp (atmos flavor 2, work in progress): the GEOMETRY that per-station-pair HF
 // propagation is built on — great-circle distance & bearing between two lat/lon, and the solar geometry
 // (subsolar point, solar elevation at a place/time, day/night, distance to the terminator) that drives
 // D-layer absorption, the grey-line enhancement, and NVIS/day-night mode gating.
 //
-// Pure math, no deps, header-only, namespace hfsim — matches the rest of atmos so it can graduate into
-// include/hfsim/ when flavor 2 is built for real. It deliberately stops at geometry: the propagation model
-// (MUF/LUF, layer critical frequencies, path loss, fading per mode) that CONSUMES this geometry is the
-// physics-judgement part and is only sketched in the design notes, not implemented here yet.
+// Pure math, no deps, header-only, namespace hfsim. It deliberately stops at geometry: the propagation
+// model that consumes it (layers, MUF, absorption, link budget) is hfprop.hpp.
 #pragma once
 #include <cmath>
+#include <cstdint>
 
 namespace hfsim {
 
@@ -75,6 +74,72 @@ inline void gc_midpoint(double lat1, double lon1, double lat2, double lon2, doub
 	const double bx = std::cos(p2) * std::cos(dl), by = std::cos(p2) * std::sin(dl);
 	mlat = rad2deg(std::atan2(std::sin(p1) + std::sin(p2), std::sqrt((std::cos(p1) + bx) * (std::cos(p1) + bx) + by * by)));
 	mlon = rad2deg(l1 + std::atan2(by, std::cos(p1) + bx));
+}
+
+// Point reached by travelling `dist_km` along the great circle that leaves (lat,lon) on initial bearing
+// `brg_deg`. Walking a path this way (from A, on A's bearing) covers both the short path (bearing to B) and
+// the long path (that bearing + 180, for 2*pi*R - d km) with the same code.
+inline void gc_destination(double lat, double lon, double brg_deg, double dist_km, double &olat, double &olon)
+{
+	const double p1 = deg2rad(lat), l1 = deg2rad(lon), b = deg2rad(brg_deg), a = dist_km / kEarthR_km;
+	const double p2 = std::asin(std::sin(p1) * std::cos(a) + std::cos(p1) * std::sin(a) * std::cos(b));
+	const double l2 = l1 + std::atan2(std::sin(b) * std::sin(a) * std::cos(p1), std::cos(a) - std::sin(p1) * std::sin(p2));
+	olat = rad2deg(p2);
+	olon = rad2deg(l2);
+	while (olon > 180) olon -= 360;
+	while (olon < -180) olon += 360;
+}
+constexpr double kEarthCircumference_km = 2.0 * M_PI * kEarthR_km;
+
+// Geomagnetic (centred-dipole) latitude. Dipole north pole at 80.65 N, 72.68 W (IGRF-13, epoch 2020) —
+// close enough for auroral-oval and storm-effect gating, which is all it is used for.
+inline double geomag_lat_deg(double lat, double lon)
+{
+	const double pl = deg2rad(80.65), pn = deg2rad(-72.68), p = deg2rad(lat), l = deg2rad(lon);
+	return rad2deg(std::asin(std::sin(p) * std::sin(pl) + std::cos(p) * std::cos(pl) * std::cos(l - pn)));
+}
+
+// ---- UTC time (seconds since the Unix epoch, UTC) -> civil date, day of year, fractional UT hour ----
+// Howard Hinnant's days_from_civil / civil_from_days (public domain), proleptic Gregorian.
+inline int64_t days_from_civil(int y, int m, int d)
+{
+	y -= m <= 2;
+	const int64_t era = (y >= 0 ? y : y - 399) / 400;
+	const unsigned yoe = unsigned(y - era * 400);
+	const unsigned doy = (153 * unsigned(m + (m > 2 ? -3 : 9)) + 2) / 5 + unsigned(d) - 1;
+	const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	return era * 146097 + int64_t(doe) - 719468;
+}
+inline void civil_from_days(int64_t z, int &y, int &m, int &d)
+{
+	z += 719468;
+	const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+	const unsigned doe = unsigned(z - era * 146097);
+	const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	const unsigned mp = (5 * doy + 2) / 153;
+	d = int(doy - (153 * mp + 2) / 5 + 1);
+	m = int(mp < 10 ? mp + 3 : mp - 9);
+	y = int(int64_t(yoe) + era * 400 + (m <= 2));
+}
+// UTC seconds since the epoch for a civil UTC date/time.
+inline double utc_seconds(int y, int mo, int d, int h = 0, int mi = 0, double s = 0)
+{
+	return double(days_from_civil(y, mo, d)) * 86400.0 + h * 3600.0 + mi * 60.0 + s;
+}
+// Day of year (1..366) and fractional UT hour for a UTC instant.
+inline void utc_doy_hour(double t_utc, int &doy, double &ut_hours)
+{
+	const double days = std::floor(t_utc / 86400.0);
+	int y, m, d; civil_from_days(int64_t(days), y, m, d);
+	doy = int(int64_t(days) - days_from_civil(y, 1, 1)) + 1;
+	ut_hours = (t_utc - days * 86400.0) / 3600.0;
+}
+// Solar elevation at a place for a UTC instant (seconds since the epoch).
+inline double solar_elevation_at(double lat, double lon, double t_utc)
+{
+	int doy; double h; utc_doy_hour(t_utc, doy, h);
+	return solar_elevation_deg(lat, lon, doy, h);
 }
 
 }  // namespace hfsim

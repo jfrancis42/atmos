@@ -1,15 +1,21 @@
-# atmos smoke test build
+# atmos tests: the DSP smoke test plus the flavor-2 geometry and propagation unit tests
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 INCLUDE   = -I ../include
+HEADERS   = $(wildcard ../include/hfsim/*.hpp)
+BINS      = smoke hfgeo_test hfprop_test
 
-smoke: smoke.cpp $(wildcard ../include/hfsim/*.hpp)
-	$(CXX) $(CXXFLAGS) $(INCLUDE) smoke.cpp -o smoke
+all: $(BINS)
 
-test: smoke
+%: %.cpp $(HEADERS)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) $< -o $@
+
+test: $(BINS)
 	./smoke
+	./hfgeo_test
+	./hfprop_test
 
 clean:
-	rm -f smoke
+	rm -f $(BINS)
 
-.PHONY: test clean
+.PHONY: all test clean
