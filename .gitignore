@@ -11,6 +11,9 @@ examples/demo
 tests/smoke
 tests/hfgeo_test
 tests/hfprop_test
+tests/server_test
+server/atmos-server
+examples/atmos-client
 examples/proptable
 
 # Editor / OS cruft

@@ -3,7 +3,7 @@ CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 INCLUDE   = -I ../include
 HEADERS   = $(wildcard ../include/hfsim/*.hpp)
-BINS      = demo proptable
+BINS      = demo proptable atmos-client
 
 all: $(BINS)
 

@@ -7,13 +7,14 @@
 > **Renamed from `hf-channel-sim` (2026-12-04).** The C++ API (namespace `hfsim`, the `hfsim/` include
 > path) is unchanged.
 >
-> **There is no network or multi-user functionality yet.** `atmos` is planned to grow two "flavors":
-> (1) the local, same-host channel this library already provides, which a host program uses to join two
-> radios/modems on one computer (the library itself does no audio I/O and no networking); (2) a networked
-> server that computes per-station-pair atmospheric effects from each client's lat/lon, a chosen HF
-> frequency and GMT time, and live or manual propagation inputs (SFI/MUF/…). Flavor 2 is **not
-> implemented**: there is no server, client, protocol or port in this repository. Its propagation core
-> (stage 1, work in progress) is here — see *Per-station-pair propagation* below and *Roadmap*.
+> **Two "flavors".** (1) The local, same-host channel this library provides, which a host program uses to
+> join two radios/modems on one computer (the library itself does no audio I/O and no networking).
+> (2) A networked server that simulates one 3 kHz HF segment shared by many stations, shaping each ordered
+> station pair's audio from the stations' positions, the frequency, a simulated UTC and manual or live
+> (NOAA SWPC) space weather. Flavor 2 is **work in progress**: its propagation core (stage 1) and a
+> first server, client library and wire protocol (stage 2) exist and are tested on one machine; they have
+> not been used across a LAN, with real modems, or in a container yet. See *Per-station-pair propagation*
+> and *The atmos server* below, and *Roadmap*.
 
 `atmos` is a header-only, `std`-only C++17 library (namespace `hfsim`) that degrades a real
 audio-passband waveform the way a **real HF radio path** does — not the way a textbook does. You feed it
@@ -82,6 +83,7 @@ approximates, and its accuracy limits — is in [`docs/`](docs/):
 - [`docs/channel.md`](docs/channel.md) — the composite `Channel`, ordering, non-reciprocity, replay
 - [`docs/presets.md`](docs/presets.md) — the named scenario presets and how they are built
 - [`docs/propagation.md`](docs/propagation.md) — per-station-pair propagation (flavor 2, work in progress)
+- [`docs/server.md`](docs/server.md) — the networked server, its protocol, levels and CPU budget (flavor 2, work in progress)
 
 The `docs/` pages predate the level changes described in *Signal levels and scaling* below (preset
 `snr_db`/`floor_ratio` values, the meaning of `clip_lim` and `intermod_k`). Where they disagree, the
@@ -113,7 +115,8 @@ under impulsive QRN — a quick honest readout of degradation).
 ### Run the smoke test
 
 ```
-cd tests && make test          # smoke test of every DSP module + the hfgeo/hfprop unit tests; exit 0 = pass
+cd tests && make test          # smoke test of every DSP module, the hfgeo/hfprop unit tests and the
+                               # end-to-end server test (~16 s, loopback only); exit 0 = pass
 ```
 
 ## Streaming a continuous link: `hfsim::Stream`
@@ -175,6 +178,28 @@ inputs, closed-form antennas. It reproduces the familiar band behaviour (40 m NV
 night at solar minimum, 10 m closed at night, 20 m DX in the daytime window) and leans pessimistic on
 long DX. Nothing in it touches the network. Full description, sources, decisions and the sanity check:
 [`docs/propagation.md`](docs/propagation.md).
+
+## The atmos server (flavor 2, work in progress)
+
+`atmos-server` (`server/`) simulates **one 3 kHz segment** (centre anywhere in 1000–30000 kHz) shared by
+up to 16 stations (configurable) that connect over TCP. Each station registers a call sign, a position,
+its P.372 man-made noise category and optionally its antenna and power; the server streams back, in real
+time at 9600 Hz, what its receiver hears: every other keyed station through that pair's propagation, plus
+its own fixed noise floor, static and site interference. Half duplex: a keyed station's receiver is muted.
+
+```
+cd server && make && cd ../examples && make atmos-client
+../server/atmos-server --now --khz 14300            # the band as it is right now (SWPC space weather)
+../server/atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2   # or by hand
+./atmos-client --call W0AAA --lat 39.5 --lon -104.8 --tone 1000 --tx-at 2 --tx-len 3 --duration 8
+./atmos-client --call K0BBB --lat 39.1 --lon -94.58 --record kc.wav --duration 8 --status
+```
+
+A client is a few lines with `include/atmos/client.hpp` (lockstep: answer each 20 ms RX block with one TX
+block). The protocol (framed TCP, JSON registration and status, S16LE audio), the level conventions, the
+space-weather sources and fallback, the measured CPU cost (~0.7 % of a core per pair direction here; the
+default cap of 16 needs ~1.7 cores even with every station keyed) and what is untested are in
+[`docs/server.md`](docs/server.md). No authentication: bind it to loopback or a LAN address only.
 
 ## Signal levels and scaling
 
@@ -267,13 +292,12 @@ Still to do before a standalone public release:
 - `Stream`: the SSB filter and AGC in streaming form; interference-amplitude anchoring in the batch path;
   absolute level calibration against a real receiver.
 - **Networked multi-station server ("flavor 2") — in progress.** Stage 1, the per-pair propagation
-  core (`hfprop.hpp`, `hfgeo.hpp`, [`docs/propagation.md`](docs/propagation.md)), exists; the server,
-  protocol and web fetch of SFI/Kp do not. A server that is given one
-  3 kHz segment somewhere in 1–30 MHz, a GMT start time and propagation inputs (SFI, MUF and the like, set
-  by hand or fetched from the web), accepts clients that register a lat/lon and a local noise category,
-  and shapes the audio of each ordered station pair with that pair's own channel. The per-sample DSP
-  would be this library unchanged; the per-pair propagation model is the stage-1 work above, and the
-  network protocol is not designed in detail yet.
+  core (`hfprop.hpp`, `hfgeo.hpp`, [`docs/propagation.md`](docs/propagation.md)), and stage 2, the
+  server, client library, wire protocol v1 and the SWPC fetch ([`docs/server.md`](docs/server.md)),
+  exist and pass their tests on one machine. Still to do: use across a LAN with real modems; receiver
+  AGC/SSB filter and radio offsets per station (as signum's simplex-sim has); fetched foF2/MUF maps
+  through the `IonoSource` hook; validation of the propagation against VOACAP/P.533 and on-air
+  statistics; a LAN-only deployment.
 - A frozen public API and versioned releases.
 
 ## Provenance

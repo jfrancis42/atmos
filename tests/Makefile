@@ -1,21 +1,26 @@
-# atmos tests: the DSP smoke test plus the flavor-2 geometry and propagation unit tests
+# atmos tests: the DSP smoke test, the flavor-2 geometry and propagation unit tests, and the end-to-end
+# server test (starts ../server/atmos-server on 127.0.0.1 and connects four stations; ~15 s, real time)
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 INCLUDE   = -I ../include
-HEADERS   = $(wildcard ../include/hfsim/*.hpp)
-BINS      = smoke hfgeo_test hfprop_test
+HEADERS   = $(wildcard ../include/hfsim/*.hpp) $(wildcard ../include/atmos/*.hpp)
+BINS      = smoke hfgeo_test hfprop_test server_test
 
 all: $(BINS)
 
 %: %.cpp $(HEADERS)
-	$(CXX) $(CXXFLAGS) $(INCLUDE) $< -o $@
+	$(CXX) $(CXXFLAGS) $(INCLUDE) $< -o $@ -pthread
 
-test: $(BINS)
+server:
+	$(MAKE) -C ../server
+
+test: $(BINS) server
 	./smoke
 	./hfgeo_test
 	./hfprop_test
+	./server_test
 
 clean:
 	rm -f $(BINS)
 
-.PHONY: all test clean
+.PHONY: all test clean server

@@ -1,8 +1,9 @@
 # Propagation — per-station-pair HF paths (`hfprop.hpp`, `hfgeo.hpp`)
 
-> **Flavor 2, work in progress (stage 1 of the networked server).** This is the propagation core only:
-> there is still **no server, no client, no protocol and no network access** in this repository. Nothing
-> here fetches anything; every input is given by the caller.
+> **Flavor 2, work in progress (stage 1 of the networked server).** This is the propagation core only.
+> Nothing in `hfprop.hpp` fetches anything; every input is given by the caller. The server that uses it
+> (stage 2: per-listener mixing, the protocol, the NOAA SWPC fetch of SFI/Kp/SSN) is described in
+> [`server.md`](server.md).
 >
 > **It is an approximation, not IRI and not VOACAP.** The ionosphere is a cheap parametric model, the loss
 > terms follow the structure of ITU-R P.533 with simplified inputs, and several numbers are hand-set. Read
@@ -58,7 +59,8 @@ pair in detail, both directions, with the Channel it produces; run it with a bad
 | RX noise figure | `Station::rx_nf_db` | 10 dB | Rarely matters on HF |
 
 A fetched or assimilated ionosphere (ionosonde, MUF maps) plugs in through `prop::IonoSource` — pass one
-to `Model`. The interface exists; no fetching implementation does (that is stage 2).
+to `Model`. The interface exists; no fetching implementation does yet (the stage-2 server fetches SFI/Kp/SSN from
+NOAA SWPC into `Drivers`, not ionosphere maps).
 
 ## The model
 
@@ -177,9 +179,9 @@ receiver it would scale the noise too; this slightly penalises lossy antennas).
 - `prop.doppler_shift_hz` from the strongest sky mode. Impulsive QRN: `eps 0.02, gamma 300` when
   atmospheric noise dominates, `0.01, 100` for a man-made floor over 45 dB, none otherwise.
 - **Not set:** `noise_ref_power` and interference. The streaming engine sets the noise against each
-  block's own signal power unless `noise_ref_power` is given; the stage-2 server must anchor it (the
-  noise is the listener's, and must be there between transmissions). Powerline combs and carriers are a
-  property of the listener's site, to be added per listener in stage 2.
+  block's own signal power unless `noise_ref_power` is given. The stage-2 server strips the noise from
+  the pair channel and generates it once per listener instead, anchored by `noise_ref_power`, with the
+  listener's site interference (see [`server.md`](server.md)).
 
 ### Clock and cache
 

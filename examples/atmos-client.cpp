@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jeff Francis, N0GQ
+//
+// atmos-client — a test station for atmos-server (flavor 2). It registers, then in lockstep with the
+// server records what it hears to a WAV file and, at a chosen moment, transmits a tone or a WAV file.
+// Two of these on one host can exchange audio through the server:
+//
+//   ./atmos-server --utc "2026-12-06 18:00" --sfi 120 &
+//   ./atmos-client --call W0AAA --lat 39.5 --lon -104.8 --tone 1000 --tx-at 2 --tx-len 3 --duration 8 &
+//   ./atmos-client --call K0BBB --lat 39.1 --lon -94.6 --record kc.wav --duration 8 --status
+//
+// Audio is 16-bit mono at 9600 Hz both ways (WAV files in and out must be that format).
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "atmos/client.hpp"
+
+static bool read_wav(const std::string &path, std::vector<int16_t> &pcm, std::string &err)
+{
+	FILE *f = std::fopen(path.c_str(), "rb");
+	if (!f) { err = "cannot open " + path; return false; }
+	std::vector<uint8_t> d;
+	uint8_t buf[65536]; size_t n;
+	while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) d.insert(d.end(), buf, buf + n);
+	std::fclose(f);
+	auto u32 = [&](size_t o) { return uint32_t(d[o]) | uint32_t(d[o + 1]) << 8 | uint32_t(d[o + 2]) << 16 | uint32_t(d[o + 3]) << 24; };
+	auto u16 = [&](size_t o) { return uint16_t(d[o] | d[o + 1] << 8); };
+	if (d.size() < 12 || std::memcmp(d.data(), "RIFF", 4) || std::memcmp(d.data() + 8, "WAVE", 4)) { err = path + ": not a WAV file"; return false; }
+	size_t o = 12; bool fmt_ok = false;
+	while (o + 8 <= d.size()) {
+		const uint32_t len = u32(o + 4);
+		if (!std::memcmp(d.data() + o, "fmt ", 4) && o + 8 + 16 <= d.size()) {
+			const uint16_t fmt = u16(o + 8), ch = u16(o + 10), bits = u16(o + 22);
+			const uint32_t rate = u32(o + 12);
+			if (fmt != 1 || ch != 1 || bits != 16 || rate != 9600) { err = path + ": must be 16-bit PCM mono at 9600 Hz (resample it first, e.g. sox in.wav -r 9600 -c 1 -b 16 out.wav)"; return false; }
+			fmt_ok = true;
+		} else if (!std::memcmp(d.data() + o, "data", 4)) {
+			if (!fmt_ok) { err = path + ": data before fmt"; return false; }
+			const size_t m = std::min<size_t>(len, d.size() - o - 8) / 2;
+			pcm.resize(m);
+			for (size_t i = 0; i < m; i++) pcm[i] = int16_t(u16(o + 8 + 2 * i));
+			return true;
+		}
+		o += 8 + len + (len & 1);
+	}
+	err = path + ": no data chunk";
+	return false;
+}
+
+static bool write_wav(const std::string &path, const std::vector<int16_t> &pcm)
+{
+	FILE *f = std::fopen(path.c_str(), "wb");
+	if (!f) return false;
+	auto w32 = [&](uint32_t v) { uint8_t b[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)}; std::fwrite(b, 1, 4, f); };
+	auto w16 = [&](uint16_t v) { uint8_t b[2] = {uint8_t(v), uint8_t(v >> 8)}; std::fwrite(b, 1, 2, f); };
+	const uint32_t bytes = uint32_t(pcm.size() * 2);
+	std::fwrite("RIFF", 1, 4, f); w32(36 + bytes); std::fwrite("WAVEfmt ", 1, 8, f);
+	w32(16); w16(1); w16(1); w32(9600); w32(9600 * 2); w16(2); w16(16);
+	std::fwrite("data", 1, 4, f); w32(bytes);
+	for (int16_t s : pcm) w16(uint16_t(s));
+	return std::fclose(f) == 0;
+}
+
+static void usage()
+{
+	std::printf(
+	    "usage: atmos-client --call CALL --lat LAT --lon LON [options]\n"
+	    "  --host H --port N     server (default 127.0.0.1:7373)\n"
+	    "  --noise CAT           business|residential|rural|quiet (default residential)\n"
+	    "  --antenna TYPE[,H]    isotropic|dipole|vertical|yagi|loop, optional height in m (default: server's dipole at 10 m)\n"
+	    "  --tx-w W              transmitter power (default 100)\n"
+	    "  --keying vox|ptt      (default vox: the PTT flag or loud audio keys the station)\n"
+	    "  --no-interference     no site interference (PLC comb, carriers) at this receiver\n"
+	    "  --duration S          stay on for S seconds (default 10)\n"
+	    "  --record FILE.wav     record everything this station hears (9600 Hz mono 16-bit)\n"
+	    "  --tone HZ             transmit a tone ...\n"
+	    "  --send FILE.wav       ... or a WAV file (9600 Hz mono 16-bit)\n"
+	    "  --tone-rms R          tone RMS (default 5657 = the server's full-power reference)\n"
+	    "  --tx-at S --tx-len S  start transmitting S seconds after connecting, for S seconds (tone; default 2 and 3)\n"
+	    "  --status              print every STATUS message (JSON) to stdout\n");
+}
+
+int main(int argc, char **argv)
+{
+	std::string host = "127.0.0.1", record, sendfile, antenna;
+	int port = atmos::proto::kDefaultPort;
+	atmos::Registration reg;
+	double duration = 10, tone = 0, tone_rms = 5657, tx_at = 2, tx_len = 3;
+	bool show_status = false, have_lat = false, have_lon = false;
+	auto need = [&](int &i) -> const char * { if (i + 1 >= argc) { std::fprintf(stderr, "missing value after %s\n", argv[i]); std::exit(2); } return argv[++i]; };
+	for (int i = 1; i < argc; i++) {
+		const std::string a = argv[i];
+		if (a == "--host") host = need(i);
+		else if (a == "--port") port = std::atoi(need(i));
+		else if (a == "--call") reg.call = need(i);
+		else if (a == "--lat") { reg.lat = std::atof(need(i)); have_lat = true; }
+		else if (a == "--lon") { reg.lon = std::atof(need(i)); have_lon = true; }
+		else if (a == "--noise") reg.noise = need(i);
+		else if (a == "--antenna") antenna = need(i);
+		else if (a == "--tx-w") reg.tx_w = std::atof(need(i));
+		else if (a == "--keying") reg.keying = need(i);
+		else if (a == "--no-interference") reg.interference = false;
+		else if (a == "--duration") duration = std::atof(need(i));
+		else if (a == "--record") record = need(i);
+		else if (a == "--tone") tone = std::atof(need(i));
+		else if (a == "--send") sendfile = need(i);
+		else if (a == "--tone-rms") tone_rms = std::atof(need(i));
+		else if (a == "--tx-at") tx_at = std::atof(need(i));
+		else if (a == "--tx-len") tx_len = std::atof(need(i));
+		else if (a == "--status") show_status = true;
+		else if (a == "-h" || a == "--help") { usage(); return 0; }
+		else { std::fprintf(stderr, "unknown option %s (--help)\n", a.c_str()); return 2; }
+	}
+	if (!have_lat || !have_lon) { std::fprintf(stderr, "--lat and --lon are required\n"); return 2; }
+	if (!antenna.empty()) {
+		const size_t c = antenna.find(',');
+		reg.antenna = atmos::Json::object().set("type", antenna.substr(0, c));
+		if (c != std::string::npos) reg.antenna.set("height_m", std::atof(antenna.c_str() + c + 1));
+	}
+	std::vector<int16_t> txsig;
+	if (!sendfile.empty()) {
+		std::string err;
+		if (!read_wav(sendfile, txsig, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+	} else if (tone > 0) {
+		txsig.resize(size_t(tx_len * 9600));
+		const double amp = tone_rms * std::sqrt(2.0);
+		for (size_t i = 0; i < txsig.size(); i++) txsig[i] = int16_t(std::lround(amp * std::sin(2 * M_PI * tone * double(i) / 9600.0)));
+	}
+
+	atmos::Client cl;
+	std::string err;
+	if (!cl.connect(host, port, reg, err)) { std::fprintf(stderr, "atmos-client: %s\n", err.c_str()); return 1; }
+	std::fprintf(stderr, "atmos-client: %s registered as id %d, block %d\n", reg.call.c_str(), cl.id(), cl.block());
+	const long total = long(duration * 9600), tx_start = long(tx_at * 9600);
+	std::vector<int16_t> rx, tx, rec;
+	long n = 0, muted = 0, underruns = 0;
+	long seen_status = 0;
+	while (n < total) {
+		uint32_t flags = 0;
+		if (!cl.recv_audio(rx, nullptr, &flags)) { std::fprintf(stderr, "atmos-client: %s\n", cl.last_error().c_str()); break; }
+		if (flags & atmos::proto::kFlagMuted) muted++;
+		if (flags & atmos::proto::kFlagUnderrun) underruns++;
+		if (!record.empty()) rec.insert(rec.end(), rx.begin(), rx.end());
+		if (show_status && cl.status_count() != seen_status) { seen_status = cl.status_count(); std::printf("%s\n", cl.last_status().dump().c_str()); std::fflush(stdout); }
+		tx.assign(rx.size(), 0);
+		bool keyed = false;
+		for (size_t i = 0; i < tx.size(); i++) {
+			const long k = n + long(i) - tx_start;
+			if (k >= 0 && k < long(txsig.size())) { tx[i] = txsig[size_t(k)]; keyed = true; }
+		}
+		if (!cl.send_audio(tx.data(), tx.size(), keyed)) { std::fprintf(stderr, "atmos-client: %s\n", cl.last_error().c_str()); break; }
+		n += long(rx.size());
+	}
+	cl.close();
+	if (!record.empty() && !write_wav(record, rec)) { std::fprintf(stderr, "cannot write %s\n", record.c_str()); return 1; }
+	std::fprintf(stderr, "atmos-client: %s done, %.1f s, %ld blocks muted (keyed), %ld underruns%s%s\n", reg.call.c_str(), double(n) / 9600, muted, underruns,
+	             record.empty() ? "" : ", recorded ", record.c_str());
+	return 0;
+}
