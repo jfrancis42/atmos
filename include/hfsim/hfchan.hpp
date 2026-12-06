@@ -29,6 +29,11 @@ struct Channel {
 	double noise_ref_power = 0;         // Stream: >0 = the AWGN/QRN floor is set against this signal power (a fixed,
 	                                    // continuous floor: it does not follow a fade, and it is there between
 	                                    // transmissions); 0 = against each block's own propagated power (as before)
+	double interf_ref_rms = 0;          // Stream: >0 = structured interference (CW, comb, sweep), the clip and the
+	                                    // intermod are anchored to this fixed signal RMS, so a carrier or a comb line
+	                                    // is a steady tone, as on the air; 0 = each block's own RMS (as before: the
+	                                    // lines rose and fell with every fade and every symbol of the signal, and
+	                                    // froze at the last block's level between transmissions)
 
 	Propagation prop;                   // multipath/fade/Doppler/polarization/events/scatter
 	ImpulsiveNoise impulse;             // QRN (eps=0 => none)

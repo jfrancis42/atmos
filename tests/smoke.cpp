@@ -19,6 +19,8 @@
 #include "hfsim/hffade.hpp"
 #include "hfsim/hffront.hpp"
 #include "hfsim/hfchan.hpp"
+#include "hfsim/hfstream.hpp"
+#include "hfsim/hfchan.hpp"
 
 namespace {
 
@@ -140,6 +142,29 @@ int main()
 		fwd.apply(a, rng);
 		rev.apply(b, rng);
 		check(all_finite(a) && all_finite(b), "record-and-replay + independent fwd/return channels");
+	}
+
+	// Streaming: the band stays audible after a transmission ends. Until 2026-12-06 the anchor RMS was taken from
+	// the filters' residue in the first silent block, the clip (8 x that RMS) collapsed to almost nothing, and the
+	// noise floor, carriers and combs vanished between transmissions.
+	for (int fixed = 0; fixed < 2; fixed++) {
+		hfsim::Channel ch = hfsim::Channel::noisy_urban(kFs);
+		ch.snr_db = 25;
+		if (fixed) { ch.noise_ref_power = 0.5; ch.interf_ref_rms = 0.25; }
+		hfsim::Stream st(ch, 7);
+		const int blk = 64;
+		std::vector<float> in(blk), out(blk);
+		double during = 0, after = 0; long nd = 0, na = 0;
+		for (int b = 0; b < int(3 * kFs) / blk; b++) {
+			for (int i = 0; i < blk; i++) { const long n = long(b) * blk + i; in[size_t(i)] = n < long(kFs) ? float(0.25 * std::sqrt(2.0) * std::sin(2 * M_PI * 1000.0 * double(n) / kFs)) : 0.f; }
+			st.process(in.data(), out.data(), size_t(blk));
+			const long n0 = long(b) * blk;
+			for (int i = 0; i < blk; i++) { const double v = double(out[size_t(i)]) * out[size_t(i)];
+				if (n0 > long(0.5 * kFs) && n0 < long(kFs)) { during += v; nd++; } else if (n0 > long(1.5 * kFs)) { after += v; na++; } }
+		}
+		const double r = std::sqrt((after / double(na)) / (during / double(nd)));
+		check(r > 0.1, fixed ? "Stream (fixed references): noise and interference persist after a transmission"
+		                     : "Stream (block-anchored): noise and interference persist after a transmission");
 	}
 
 	std::printf("\n%s (%d failure%s)\n", failures ? "SMOKE TEST FAILED" : "SMOKE TEST PASSED",

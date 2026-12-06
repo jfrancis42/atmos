@@ -167,6 +167,13 @@ is still to come.)
   distortion at roughly RMS level, independent of input scale.
 - **Interference amplitudes** (`cw`, `comb`, `sweep`) are multiples of the signal RMS in `Stream`; in the
   batch `Channel::apply()` path they are still absolute amplitudes (anchoring there is a to-do).
+- **What "the signal RMS" is in `Stream`.** By default, a tracked level that follows a rising signal at
+  once and falls by at most ~3 dB per second, so a fade or the silence after a transmission does not pull
+  the clip, the carriers and the combs down with it. Set `Channel::interf_ref_rms` (> 0) to anchor them to
+  a fixed RMS instead: carriers and comb lines are then exactly steady tones, as on the air. (Before
+  2026-12-06 the anchor was each block's own RMS: carriers and combs rose and fell with every fade, and the
+  first silent block after a transmission collapsed the 8 × RMS clip, which silenced the noise floor and
+  all interference until the next transmission.)
 
 ## KNOBS overview
 

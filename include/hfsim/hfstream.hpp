@@ -127,8 +127,17 @@ struct Stream {
 		// means "0.3 x the signal RMS", and clip_lim is "that many x the signal RMS". A silent block reuses the
 		// last block's RMS so interference/overload persist through gaps. (Provisional anchoring — proper
 		// absolute calibration against a real receiver's levels is a later pass.)
-		{ double sp = 0; long sn = 0; for (float v : y) if (v != 0.f) { sp += double(v) * v; sn++; } if (sn) last_srms = std::sqrt(sp / double(sn)); }
-		const double arms = last_srms > 0 ? last_srms : 1.0;
+		// The anchor follows a rising signal at once but falls slowly (~3 dB per second at 9.6 kHz, 64-sample
+		// blocks): a fade, or the silence after a transmission (where only the filters' residue is non-zero), must
+		// not become it. Until 2026-12-06 it was each block's own RMS, so the clip (8 x the anchor) collapsed in the
+		// first silent block and pinned everything — the noise floor, carriers, combs — to near zero between
+		// transmissions, and carriers and combs rose and fell with every fade. Channel::interf_ref_rms, when set,
+		// replaces it with a fixed level.
+		{ double sp = 0; long sn = 0; for (float v : y) if (v != 0.f) { sp += double(v) * v; sn++; }
+		  const double r = sn ? std::sqrt(sp / double(sn)) : 0.0;
+		  const double decay = std::pow(0.5, double(m) / (fs * 2.0));   // halves (in amplitude) in 2 s
+		  last_srms = std::max(r, last_srms * decay); }
+		const double arms = ch.interf_ref_rms > 0 ? ch.interf_ref_rms : (last_srms > 0 ? last_srms : 1.0);
 
 		// structured interference — amplitudes RELATIVE to the signal RMS
 		for (auto &c : ch.cw) for (size_t i = 0; i < m; i++) y[i] += float(arms * c.amp * std::cos(2 * M_PI * c.hz * double(n + long(i)) / fs + c.phase));
