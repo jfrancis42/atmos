@@ -12,7 +12,8 @@
 > radios/modems on one computer (the library itself does no audio I/O and no networking); (2) a networked
 > server that computes per-station-pair atmospheric effects from each client's lat/lon, a chosen HF
 > frequency and GMT time, and live or manual propagation inputs (SFI/MUF/…). Flavor 2 is **not
-> implemented**: there is no server, client, protocol or port in this repository. See *Roadmap* below.
+> implemented**: there is no server, client, protocol or port in this repository. Its propagation core
+> (stage 1, work in progress) is here — see *Per-station-pair propagation* below and *Roadmap*.
 
 `atmos` is a header-only, `std`-only C++17 library (namespace `hfsim`) that degrades a real
 audio-passband waveform the way a **real HF radio path** does — not the way a textbook does. You feed it
@@ -69,6 +70,7 @@ regression. It is an **additional, higher-fidelity channel** for hardening a mod
 | RX front-end | `hffront.hpp` | SSB bandpass (biquad cascade with group delay); AGC dynamics; clip/overload; cubic intermod |
 | Composite channel | `hfchan.hpp` | `hfsim::Channel` applies all of the above in physical order; path non-reciprocity (use two instances); record-and-replay hook for real off-air captures; named scenario presets |
 | Streaming wrapper | `hfstream.hpp` | `hfsim::Stream` degrades a **continuous** audio stream block by block with one persistent channel realisation (no seams at block boundaries); optional Hilbert lookahead. See *Streaming a continuous link* below |
+| Per-pair propagation (flavor 2, WIP) | `hfprop.hpp`, `hfgeo.hpp` | Parametric ionosphere, mode table (GW/NVIS/E/Es/F2/long path/chordal), link budget, P.372-style noise floor, Link → `Channel`. See [`docs/propagation.md`](docs/propagation.md) |
 
 Per-effect documentation — every knob, its meaning, typical range, preset values, the standard it
 approximates, and its accuracy limits — is in [`docs/`](docs/):
@@ -79,6 +81,7 @@ approximates, and its accuracy limits — is in [`docs/`](docs/):
 - [`docs/frontend.md`](docs/frontend.md) — SSB filter, AGC, clip, intermod
 - [`docs/channel.md`](docs/channel.md) — the composite `Channel`, ordering, non-reciprocity, replay
 - [`docs/presets.md`](docs/presets.md) — the named scenario presets and how they are built
+- [`docs/propagation.md`](docs/propagation.md) — per-station-pair propagation (flavor 2, work in progress)
 
 The `docs/` pages predate the level changes described in *Signal levels and scaling* below (preset
 `snr_db`/`floor_ratio` values, the meaning of `clip_lim` and `intermod_k`). Where they disagree, the
@@ -110,7 +113,7 @@ under impulsive QRN — a quick honest readout of degradation).
 ### Run the smoke test
 
 ```
-cd tests && make test          # compiles smoke.cpp, exercises every module, exits 0 on pass
+cd tests && make test          # smoke test of every DSP module + the hfgeo/hfprop unit tests; exit 0 = pass
 ```
 
 ## Streaming a continuous link: `hfsim::Stream`
@@ -147,6 +150,31 @@ ab.process(in, out, n);        // float *in, float *out, size_t n; out may alias
   (AGC envelope) — because per-block state would pump or ring at block seams. Clip and intermod (memoryless)
   are applied, as are multipath/fading, Doppler, Faraday, fade events, scatter, impulsive + Gaussian
   noise and all structured interference. `recorded_noise` is not used by `Stream`.
+
+## Per-station-pair propagation (flavor 2, work in progress)
+
+`hfprop.hpp` (with the geometry in `hfgeo.hpp`) is the first stage of flavor 2: given two stations
+(lat/lon, P.372 noise category, optional antenna and TX power), one 3 kHz segment in 1–30 MHz (in kHz),
+a UTC time and the space-weather drivers (SFI/SSN/Kp, optional foF2/foE/hmF2/foEs/MUF(3000) overrides),
+it decides which modes exist — ground wave, NVIS, E, sporadic-E, n-hop F2 on the short and long path, a
+chordal long-haul mode, grey-line and auroral effects — closes a link budget for each against the
+receiver's noise floor, and produces an `hfsim::Channel` for the unchanged DSP.
+
+```cpp
+#include "hfsim/hfprop.hpp"
+hfsim::prop::Station a, b;  a.lat = 39.5; a.lon = -104.8;  b.lat = 51.5; b.lon = -0.1;
+hfsim::prop::Drivers d;  d.sfi = 120;  d.kp = 2;
+hfsim::prop::Link L = hfsim::prop::Model(14300, d).link(a, b, hfsim::utc_seconds(2026, 12, 6, 16));
+hfsim::Channel ch = hfsim::prop::to_channel(L);   // L.modes has the per-mode table
+```
+
+`cd examples && make table` prints a sanity table (Denver to a station 150 km away, Seattle and London,
+3.6–28.4 MHz, day/night, low and high flux). **It is an approximation, not IRI or VOACAP**: a parametric
+ionosphere (foF2 hand-fitted to typical mid-latitude medians), P.533-structured losses with simplified
+inputs, closed-form antennas. It reproduces the familiar band behaviour (40 m NVIS by day, 80 m long at
+night at solar minimum, 10 m closed at night, 20 m DX in the daytime window) and leans pessimistic on
+long DX. Nothing in it touches the network. Full description, sources, decisions and the sanity check:
+[`docs/propagation.md`](docs/propagation.md).
 
 ## Signal levels and scaling
 
@@ -238,12 +266,14 @@ Still to do before a standalone public release:
 - Record-and-replay capture tooling (IQ capture → `recorded_noise`).
 - `Stream`: the SSB filter and AGC in streaming form; interference-amplitude anchoring in the batch path;
   absolute level calibration against a real receiver.
-- **Networked multi-station server ("flavor 2") — planned, not started.** A server that is given one
+- **Networked multi-station server ("flavor 2") — in progress.** Stage 1, the per-pair propagation
+  core (`hfprop.hpp`, `hfgeo.hpp`, [`docs/propagation.md`](docs/propagation.md)), exists; the server,
+  protocol and web fetch of SFI/Kp do not. A server that is given one
   3 kHz segment somewhere in 1–30 MHz, a GMT start time and propagation inputs (SFI, MUF and the like, set
   by hand or fetched from the web), accepts clients that register a lat/lon and a local noise category,
   and shapes the audio of each ordered station pair with that pair's own channel. The per-sample DSP
-  would be this library unchanged; the new work is the per-pair propagation model and the network
-  protocol, neither of which is designed in detail yet.
+  would be this library unchanged; the per-pair propagation model is the stage-1 work above, and the
+  network protocol is not designed in detail yet.
 - A frozen public API and versioned releases.
 
 ## Provenance
