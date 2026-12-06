@@ -23,7 +23,7 @@ sample exactly as before.
 #include "hfsim/hfstream.hpp"
 using namespace hfsim;
 
-prop::Station a; a.name = "W0AAA"; a.lat = 39.5; a.lon = -104.8;   // dipole at 10 m, 100 W, residential
+prop::Station a; a.name = "W0AAA"; a.lat = 39.74; a.lon = -104.99;   // dipole at 10 m, 100 W, residential
 prop::Station b; b.name = "G0BBB"; b.lat = 51.5; b.lon = -0.1;
 b.noise = NoiseFloor::Rural; b.ant = prop::Antenna::yagi(15, 7.0);
 
@@ -37,7 +37,7 @@ Stream ab(ch, /*seed*/ 1);          // then ab.process(in, out, n) as usual
 ```
 
 `examples/proptable` prints the table (`make table` in `examples/` runs the sanity table below;
-`./proptable --from 39.5,-104.8 --to 51.5,-0.1 --khz 14300 --utc "2026-12-06 16:00" --sfi 120` shows one
+`./proptable --from 39.74,-104.99 --to 51.5,-0.1 --khz 14300 --utc "2026-12-06 16:00" --sfi 120` shows one
 pair in detail, both directions, with the Channel it produces; run it with a bad option to see the rest).
 
 ## Inputs and defaults
@@ -195,66 +195,83 @@ next to the per-sample DSP. With heavy time compression (e.g. 60×) that becomes
 
 ## Sanity check against common experience (2026-12-06)
 
-`examples/proptable` with no arguments: Denver (39.5 N, 104.8 W) to a station 150 km north, Seattle
+`examples/proptable` with no arguments: Denver (39.74 N, 104.99 W) to a station 150 km north, Seattle
 (1670 km) and London (7550 km); 100 W, dipoles at 10 m, residential noise at both ends; Kp 2. Cell = link
 SNR in 3 kHz and the strongest mode (−99 = no mode at all). "Open" ≥ +3 dB, "marginal" −20…+3 (FT8/CW
 territory), "closed" below.
 
 ```
-=== SFI 70 (R12 9)  2026-12-06 19:00Z (Denver noon, London dark)
-           3600      7100      14300     21300     28400
-150km-N   +23 NVIS   +7 NVIS   -60 GW    -62 GW    -64 GW
-Seattle   -70 2E     +7 2F2    +15 1F2   -29 1F2   -99 -
-London    -99 -      -99 -     -99 -     -99 -     -99 -
-=== SFI 70  2026-12-06 15:30Z (Denver morning, London afternoon)
-150km-N   +26 NVIS   -19 NVIS  -60 GW    -62 GW    -64 GW
-Seattle    -4 2F2     -5 1F2   -99 -     -99 -     -99 -
-London    -99 -      -38 5F2   -49 chord -52 chord -99 -
-=== SFI 70  2026-12-06 07:00Z (Denver midnight)
-150km-N   -24 NVIS   -55 GW    -60 GW    -63 GW    -64 GW
-Seattle    +8 2F2    -35 2F2   -99 -     -99 -     -99 -
-London    -21 5F2    -23 chord -99 -     -99 -     -99 -
-=== SFI 70  2026-06-21 19:00Z (Denver summer noon)
-150km-N   +13 1E     -20 NVIS  -60 GW    -62 GW    -64 GW
-Seattle   -99 1E     -10 2F2    +1 1F2   -28 1F2   -99 -
-London    -99 -      -99 -     -15 chord -56 chord -51 chord
-=== SFI 150 (R12 105)  2026-12-06 19:00Z
-150km-N   +21 1E     +32 NVIS  -38 NVIS  -62 GW    -64 GW
-Seattle   -90 1E      +2 2F2   +21 2F2   +26 1F2    -2 1F2
-London    -99 -      -99 -     -48 chord -52 chord -99 -
-=== SFI 150  2026-12-06 15:30Z
-150km-N   +24 NVIS   +26 NVIS  -60 GW    -62 GW    -64 GW
-Seattle   -10 3F2     +7 1F2   -34 1F2   -80 chLP  -99 -
-London    -99 -      -47 5F2    -5 chord  -4 chord -45 chord
-=== SFI 150  2026-12-06 07:00Z
-150km-N   +31 NVIS   -17 NVIS  -60 GW    -63 GW    -64 GW
-Seattle   +11 3F2    +11 1F2   -32 1F2   -75 chLP  -99 -
-London    -21 5F2     -9 5F2   -50 chLP  -52 chord -99 -
-=== SFI 150  2026-06-21 19:00Z
-150km-N    +2 1E     +26 NVIS  -40 NVIS  -62 GW    -64 GW
-Seattle   -99 1E     -20 3F2   +12 1F2    +3 1F2   -29 1F2
-London    -99 -      -99 -     -33 5F2    -5 chord -51 chord
-Denver foF2 noon/midnight (Dec): 5.6/2.3 MHz at SFI 70, 9.8/3.9 MHz at SFI 150
+
+=== SFI 70 (R12 9), Kp 2, 2026-12-06 19:00Z (Denver noon, London dark)
+path                3600           7100          14300          21300          28400
+150km-N         +23 NVIS        +6 NVIS         -60 GW         -62 GW         -64 GW
+Seattle           -69 2E         +7 2F2        +14 1F2        -28 1F2          -99 -
+London             -99 -          -99 -          -99 -          -99 -          -99 -
+
+=== SFI 70 (R12 9), Kp 2, 2026-12-06 15:30Z (Denver morning, London afternoon)
+path                3600           7100          14300          21300          28400
+150km-N         +26 NVIS       -20 NVIS         -60 GW         -62 GW         -64 GW
+Seattle           -3 2F2         -7 1F2          -99 -          -99 -          -99 -
+London             -99 -        -38 5F2    -52 chordal    -52 chordal          -99 -
+
+=== SFI 70 (R12 9), Kp 2, 2026-12-06 07:00Z (Denver midnight)
+path                3600           7100          14300          21300          28400
+150km-N         -24 NVIS         -55 GW         -60 GW         -63 GW         -64 GW
+Seattle           +8 2F2        -35 2F2          -99 -          -99 -          -99 -
+London           -21 5F2    -23 chordal          -99 -          -99 -          -99 -
+
+=== SFI 70 (R12 9), Kp 2, 2026-06-21 19:00Z (Denver summer noon)
+path                3600           7100          14300          21300          28400
+150km-N           +13 1E       -20 NVIS         -60 GW         -62 GW         -64 GW
+Seattle           -99 1E         -9 2F2         -0 1F2        -29 1F2          -99 -
+London             -99 -          -99 -    -15 chordal    -56 chordal    -51 chordal
+
+=== SFI 150 (R12 105), Kp 2, 2026-12-06 19:00Z (Denver noon, London dark)
+path                3600           7100          14300          21300          28400
+150km-N           +21 1E       +32 NVIS       -38 NVIS         -62 GW         -64 GW
+Seattle           -88 1E         +3 2F2        +22 2F2        +26 1F2         -5 1F2
+London             -99 -          -99 -    -49 chordal    -52 chordal          -99 -
+
+=== SFI 150 (R12 105), Kp 2, 2026-12-06 15:30Z (Denver morning, London afternoon)
+path                3600           7100          14300          21300          28400
+150km-N         +24 NVIS       +25 NVIS         -60 GW         -62 GW         -64 GW
+Seattle           -9 3F2         +7 1F2        -33 1F2 -80 chordal LP          -99 -
+London             -99 -        -47 5F2     -5 chordal     -6 chordal    -45 chordal
+
+=== SFI 150 (R12 105), Kp 2, 2026-12-06 07:00Z (Denver midnight)
+path                3600           7100          14300          21300          28400
+150km-N         +31 NVIS       -17 NVIS         -60 GW         -63 GW         -64 GW
+Seattle          +11 3F2        +12 1F2        -32 1F2 -75 chordal LP          -99 -
+London           -21 5F2         -9 5F2 -50 chordal LP    -52 chordal          -99 -
+
+=== SFI 150 (R12 105), Kp 2, 2026-06-21 19:00Z (Denver summer noon)
+path                3600           7100          14300          21300          28400
+150km-N            +2 1E       +26 NVIS       -40 NVIS         -62 GW         -64 GW
+Seattle           -99 1E        -19 2F2        +13 1F2         +1 1F2        -29 1F2
+London             -99 -          -99 -        -33 5F2     -5 chordal    -51 chordal
+
+cell = link SNR in 3 kHz (dB; -99 = nothing) and the strongest mode. 100 W, dipoles at 10 m, residential noise both ends.
+ionosphere at Denver (19:00Z / 07:00Z Dec): SFI 70 foF2 5.6/2.3 foE 2.8/0.4 MHz  SFI 150 foF2 9.8/3.9 foE 3.2/0.4 MHz
 ```
 
 What agrees with experience:
 
-- **40 m NVIS at 150 km works by day** at moderate/high flux (+26…+32 dB) and fades at solar minimum or in
-  summer, when foF2 drops below ~7 MHz (+7, −19, −20) — the reason NVIS operators move to 60/80 m then.
+- **40 m NVIS at 150 km works by day** at moderate/high flux (+25…+32 dB) and fades at solar minimum or in
+  summer, when foF2 drops below ~7 MHz (+6, −20, −20) — the reason NVIS operators move to 60/80 m then.
 - **80 m NVIS works by day** (+13…+26, partly via the E layer at noon) and **at night at high flux**
   (+31), but **goes long on a solar-minimum winter night** (−24: foF2 2.3 MHz). 40 m at 150 km goes long
   every night (skip zone).
 - **20 m and up at 150 km is in the skip zone** (−38…−64; what is left is ground wave between dipoles).
 - **10 m is closed at night** on every path, and closed nearly everywhere at SFI 70.
-- **20 m Denver–Seattle is open at midday** (+15/+21) and closes at night; 80 m to Seattle is absorbed by
-  day (−70/−90) and open at night (+8/+11).
+- **20 m Denver–Seattle is open at midday** (+14/+22) and closes at night; 80 m to Seattle is absorbed by
+  day (−69/−88) and open at night (+8/+11).
 - **20 m Denver–London** opens in the Denver morning / London afternoon window at moderate–high flux and
   is closed when London is dark. With the defaults (low dipoles, residential noise) it is **marginal**:
-  at SFI 120 in December −8/−5/−6 dB at 15/16/17Z; with 7 dBi Yagis at 15 m and a rural receiver,
-  +18/+21/+20 dB. Experience says 20 m Europe from Colorado on a good winter morning is easy with a
+  at SFI 120 in December −9/−5/−7 dB at 15/16/17Z; with 7 dBi Yagis at 15 m and a rural receiver,
+  about +18/+21/+20 dB (measured before the example location moved 27 km, 2026-12-06). Experience says 20 m Europe from Colorado on a good winter morning is easy with a
   beam and hard-to-FT8-only with a low dipole in suburban noise, so this is plausible, if on the
   pessimistic side.
-- **15 m Denver–London at SFI 150** in the window: −4 (marginal); 15 m to Seattle in summer and winter at
+- **15 m Denver–London at SFI 150** in the window: −6 (marginal); 15 m to Seattle in summer and winter at
   SFI 150: open.
 - **40 m Denver–London is a night band** (−9 at SFI 150, −23 at SFI 70, −99 at Denver noon).
 
@@ -263,10 +280,10 @@ What looks off or is uncertain:
 - **Long DX is probably pessimistic** by perhaps 5–10 dB with the defaults; the hop-by-hop D-layer
   absorption at low takeoff angles (≈ 5–9 dB per hop on 20 m by day) dominates, and the chordal mode is
   only a heuristic stand-in for P.533's empirical > 7000 km method.
-- **10 m F2 at SFI 150 in winter** (Seattle −2 dB at noon) is likely pessimistic: the hand-fitted foF2 at
+- **10 m F2 at SFI 150 in winter** (Seattle −5 dB at noon) is likely pessimistic: the hand-fitted foF2 at
   Denver (9.8 MHz noon) is probably 1–2 MHz low for SFI 150 in December, and the steep above-MUF curve
   turns a slightly low MUF into a closed band.
-- **Seattle 80 m at 15:30Z SFI 70 (−4) vs 07Z (+8)**: plausible, but the dawn transition depends on the
+- **Seattle 80 m at 15:30Z SFI 70 (−3) vs 07Z (+8)**: plausible, but the dawn transition depends on the
   1-hour F2 lag guess.
 - The **summer-noon 80 m 150 km "1E" mode** is real physics (foE ≈ 3.5 MHz at noon in June) but how
   strong it is depends on the guessed E-layer behaviour near its critical frequency.

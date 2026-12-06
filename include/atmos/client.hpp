@@ -5,7 +5,7 @@
 // header-only. One Client = one station on the simulated frequency.
 //
 //   atmos::Client c;
-//   atmos::Registration r; r.call = "N0GQ"; r.lat = 39.5; r.lon = -104.8;
+//   atmos::Registration r; r.call = "W0AAA"; r.lat = 39.74; r.lon = -104.99;
 //   std::string err;
 //   if (!c.connect("127.0.0.1", 7373, r, err)) { ... }
 //   std::vector<int16_t> rx, tx(c.block());

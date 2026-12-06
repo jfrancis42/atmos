@@ -46,17 +46,17 @@ int main()
 	double dl, dn; gc_destination(0, 0, 90, gc_distance_km(0, 0, 0, 90), dl, dn);
 	chk("destination: 10008 km east of (0,0) is (0,90)", near(dl, 0, 0.01) && near(dn, 90, 0.01));
 	{ // walking A's bearing for the full A->B distance lands on B (Denver -> London)
-		const double d = gc_distance_km(39.5, -104.8, 51.5, -0.1), b = gc_bearing_deg(39.5, -104.8, 51.5, -0.1);
-		gc_destination(39.5, -104.8, b, d, dl, dn);
+		const double d = gc_distance_km(39.74, -104.99, 51.5, -0.1), b = gc_bearing_deg(39.74, -104.99, 51.5, -0.1);
+		gc_destination(39.74, -104.99, b, d, dl, dn);
 		chk("destination: Denver + bearing/dist = London", near(dl, 51.5, 0.01) && near(dn, -0.1, 0.01));
 		// the long path: bearing + 180 for (circumference - d) also lands on London
-		gc_destination(39.5, -104.8, b + 180, kEarthCircumference_km - d, dl, dn);
+		gc_destination(39.74, -104.99, b + 180, kEarthCircumference_km - d, dl, dn);
 		chk("destination: long path also lands on London", near(dl, 51.5, 0.05) && near(dn, -0.1, 0.05));
 	}
 
 	// --- geomagnetic latitude ---
 	chk("geomag pole is at geomag lat 90", near(geomag_lat_deg(80.65, -72.68), 90, 0.01));
-	chk("Denver geomag lat ~48-49 N", geomag_lat_deg(39.5, -104.8) > 47 && geomag_lat_deg(39.5, -104.8) < 50.5);
+	chk("Denver geomag lat ~48-49 N", geomag_lat_deg(39.74, -104.99) > 47 && geomag_lat_deg(39.74, -104.99) < 50.5);
 
 	// --- civil time ---
 	int y, m, d; civil_from_days(days_from_civil(2026, 12, 6), y, m, d);
@@ -67,8 +67,8 @@ int main()
 	utc_doy_hour(utc_seconds(2026, 3, 20, 12, 0), doy2, uh);
 	chk("2026-03-20 is doy 79", doy2 == 79 && near(uh, 12.0, 1e-9));
 	// Denver: daytime at 19 UTC (noon MST), night at 07 UTC (midnight MST), December
-	chk("Denver day at 19 UTC Dec", solar_elevation_at(39.5, -104.8, utc_seconds(2026, 12, 6, 19)) > 20);
-	chk("Denver night at 07 UTC Dec", solar_elevation_at(39.5, -104.8, utc_seconds(2026, 12, 6, 7)) < -40);
+	chk("Denver day at 19 UTC Dec", solar_elevation_at(39.74, -104.99, utc_seconds(2026, 12, 6, 19)) > 20);
+	chk("Denver night at 07 UTC Dec", solar_elevation_at(39.74, -104.99, utc_seconds(2026, 12, 6, 7)) < -40);
 
 	std::printf("%d ok, %d failed\n", oks, fails);
 	return fails ? 1 : 0;

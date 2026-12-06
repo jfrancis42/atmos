@@ -1,6 +1,6 @@
 # atmos-server — a shared, simulated HF frequency (flavor 2, stage 2)
 
-> **Status: stage 2 of flavor 2, work in progress, on the local `flavor2` branch.** It runs, it is tested
+> **Status: stage 2 of flavor 2, work in progress.** It runs, it is tested
 > end to end on one machine (loopback), and its levels match the propagation model it is built on. It has
 > **not** been run across a LAN, with real modems, for more than a few minutes at a time, or in a
 > container. The propagation underneath is the stage-1 parametric model (`docs/propagation.md`), which
@@ -31,7 +31,7 @@ cd server && make                    # needs libcurl headers (libcurl4-openssl-d
 cd ../examples && make atmos-client
 
 ../server/atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2 &
-./atmos-client --call W0AAA --lat 39.5 --lon -104.8 --tone 1000 --tx-at 2 --tx-len 3 --duration 8 &
+./atmos-client --call W0AAA --lat 39.74 --lon -104.99 --tone 1000 --tx-at 2 --tx-len 3 --duration 8 &
 ./atmos-client --call K0BBB --lat 39.1 --lon -94.58 --record kc.wav --duration 8 --status
 ```
 
@@ -152,7 +152,7 @@ ERROR and a close.
 ### HELLO
 
 ```json
-{"proto": 1, "call": "N0GQ", "lat": 39.5, "lon": -104.8, "noise": "residential", "rate": 9600,
+{"proto": 1, "call": "W0AAA", "lat": 39.74, "lon": -104.99, "noise": "residential", "rate": 9600,
  "keying": "vox", "tx_w": 100, "interference": true,
  "antenna": {"type": "dipole", "height_m": 10}}
 ```
@@ -190,7 +190,7 @@ ERROR and a close.
         "sfi_source": "manual", "kp_source": "manual", "ssn_source": "derived from SFI (ITU-R P.371)"},
  "you": {"id": 1, "call": "K0BBB", "keyed": false, "noise_dbm_3k": -98.6, "noise": "residential",
          "underruns": 0, "overruns": 0, "clipped_samples": 0},
- "stations": [{"id": 2, "call": "W0AAA", "lat": 39.5, "lon": -104.8, "keyed": true, "dist_km": 880.1,
+ "stations": [{"id": 2, "call": "W0AAA", "lat": 39.74, "lon": -104.99, "keyed": true, "dist_km": 880.1,
                "from": {"snr_db": 26.9, "verdict": "open", "mode": "1F2", "audible": true, "taps": 2},
                "to":   {"snr_db": 26.9, "verdict": "open", "mode": "1F2", "audible": true, "taps": 2}}],
  "server": {"stations": 2, "max_stations": 16, "load": 0.02, "late_ticks": 0}}

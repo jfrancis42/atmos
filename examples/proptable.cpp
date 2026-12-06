@@ -66,7 +66,7 @@ static double parse_utc(const char *s)
 
 static void sanity_table()
 {
-	Station den; den.name = "Denver"; den.lat = 39.5; den.lon = -104.8;
+	Station den; den.name = "Denver"; den.lat = 39.74; den.lon = -104.99;
 	Station lon; lon.name = "London"; lon.lat = 51.5; lon.lon = -0.1;
 	Station sea; sea.name = "Seattle"; sea.lat = 47.6; sea.lon = -122.3;
 	Station nv; nv.name = "150km-N"; gc_destination(den.lat, den.lon, 0.0, 150.0, nv.lat, nv.lon);

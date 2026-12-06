@@ -201,7 +201,7 @@ int main()
 		Server srv;
 		if (!srv.start({"--utc", "2026-12-06 18:00", "--khz", "14300", "--sfi", "120", "--kp", "2", "--no-es", "--no-fading"})) { check(false, "server starts"); return 1; }
 		check(true, "server starts (port %d)", srv.port);
-		Station A{"W0AAA", 39.5, -104.8}, B{"K0BBB", 39.1, -94.58}, C{"K7CCC", 47.6, -122.3}, D{"G0DDD", 51.5, -0.1};
+		Station A{"W0AAA", 39.74, -104.99}, B{"K0BBB", 39.1, -94.58}, C{"K7CCC", 47.6, -122.3}, D{"G0DDD", 51.5, -0.1};
 		run_scenario(srv, A, B, C, D);
 		srv.stop();
 		if (A.rec.empty() || B.status.is_null()) { check(false, "scenario ran and STATUS arrived"); return 1; }
@@ -262,7 +262,7 @@ int main()
 	{
 		Server srv;
 		if (!srv.start({"--utc", "2026-12-06 18:00", "--khz", "14300", "--sfi", "120", "--kp", "2", "--no-es"})) { check(false, "server starts"); return 1; }
-		Station A{"W0AAA", 39.5, -104.8}, B{"K0BBB", 39.1, -94.58}, C{"K7CCC", 47.6, -122.3}, D{"G0DDD", 51.5, -0.1};
+		Station A{"W0AAA", 39.74, -104.99}, B{"K0BBB", 39.1, -94.58}, C{"K7CCC", 47.6, -122.3}, D{"G0DDD", 51.5, -0.1};
 		B.noise = "residential"; B.interference = true;
 		run_scenario(srv, A, B, C, D);
 		srv.stop();

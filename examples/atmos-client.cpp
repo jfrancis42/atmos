@@ -6,7 +6,7 @@
 // Two of these on one host can exchange audio through the server:
 //
 //   ./atmos-server --utc "2026-12-06 18:00" --sfi 120 &
-//   ./atmos-client --call W0AAA --lat 39.5 --lon -104.8 --tone 1000 --tx-at 2 --tx-len 3 --duration 8 &
+//   ./atmos-client --call W0AAA --lat 39.74 --lon -104.99 --tone 1000 --tx-at 2 --tx-len 3 --duration 8 &
 //   ./atmos-client --call K0BBB --lat 39.1 --lon -94.6 --record kc.wav --duration 8 --status
 //
 // Audio is 16-bit mono at 9600 Hz both ways (WAV files in and out must be that format).

@@ -165,7 +165,7 @@ receiver's noise floor, and produces an `hfsim::Channel` for the unchanged DSP.
 
 ```cpp
 #include "hfsim/hfprop.hpp"
-hfsim::prop::Station a, b;  a.lat = 39.5; a.lon = -104.8;  b.lat = 51.5; b.lon = -0.1;
+hfsim::prop::Station a, b;  a.lat = 39.74; a.lon = -104.99;  b.lat = 51.5; b.lon = -0.1;
 hfsim::prop::Drivers d;  d.sfi = 120;  d.kp = 2;
 hfsim::prop::Link L = hfsim::prop::Model(14300, d).link(a, b, hfsim::utc_seconds(2026, 12, 6, 16));
 hfsim::Channel ch = hfsim::prop::to_channel(L);   // L.modes has the per-mode table
@@ -191,7 +191,7 @@ its own fixed noise floor, static and site interference. Half duplex: a keyed st
 cd server && make && cd ../examples && make atmos-client
 ../server/atmos-server --now --khz 14300            # the band as it is right now (SWPC space weather)
 ../server/atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2   # or by hand
-./atmos-client --call W0AAA --lat 39.5 --lon -104.8 --tone 1000 --tx-at 2 --tx-len 3 --duration 8
+./atmos-client --call W0AAA --lat 39.74 --lon -104.99 --tone 1000 --tx-at 2 --tx-len 3 --duration 8
 ./atmos-client --call K0BBB --lat 39.1 --lon -94.58 --record kc.wav --duration 8 --status
 ```
 

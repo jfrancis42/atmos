@@ -19,8 +19,8 @@ static void chk(const char *what, bool ok) { if (ok) oks++; else { fails++; std:
 static bool near(double a, double b, double tol) { return std::fabs(a - b) <= tol; }
 
 static Station st(const char *n, double lat, double lon) { Station s; s.name = n; s.lat = lat; s.lon = lon; return s; }
-static const Station kDen = st("Denver", 39.5, -104.8), kLon = st("London", 51.5, -0.1), kSea = st("Seattle", 47.6, -122.3);
-static Station nvis150() { Station s = st("150km", 0, 0); gc_destination(39.5, -104.8, 0.0, 150.0, s.lat, s.lon); return s; }
+static const Station kDen = st("Denver", 39.74, -104.99), kLon = st("London", 51.5, -0.1), kSea = st("Seattle", 47.6, -122.3);
+static Station nvis150() { Station s = st("150km", 0, 0); gc_destination(39.74, -104.99, 0.0, 150.0, s.lat, s.lon); return s; }
 static Link lk(double khz, const Drivers &d, const Station &a, const Station &b, double t) { return Model(khz, d).link(a, b, t); }
 static bool has_kind(const Link &L, ModeKind k) { for (auto &m : L.modes) if (m.kind == k && !m.screened) return true; return false; }
 
@@ -43,18 +43,18 @@ int main()
 		// foE at the subsolar point = 0.9 (180 + 1.44 R)^0.25 (Davies)
 		SubSolar s; { int doy; double h; utc_doy_hour(dec_noon, doy, h); s = subsolar(doy, h); }
 		chk("foE overhead sun matches Davies' formula", near(io.foE(s.lat, s.lon, dec_noon), 0.9 * std::pow(180 + 1.44 * R, 0.25), 0.05));
-		chk("foE at night floors at 0.4 MHz", near(io.foE(39.5, -104.8, dec_midnight), 0.4, 1e-9));
-		chk("foF2 Denver: noon > midnight", io.foF2(39.5, -104.8, dec_noon) > io.foF2(39.5, -104.8, dec_midnight) + 3);
-		chk("foF2 Denver Dec noon SFI 150 in 8-12 MHz", io.foF2(39.5, -104.8, dec_noon) > 8 && io.foF2(39.5, -104.8, dec_noon) < 12);
-		chk("foF2 Denver Dec midnight SFI 150 in 3-5.5 MHz", io.foF2(39.5, -104.8, dec_midnight) > 3 && io.foF2(39.5, -104.8, dec_midnight) < 5.5);
-		chk("winter anomaly: Dec noon foF2 > Jun noon foF2 (SFI 150)", io.foF2(39.5, -104.8, dec_noon) > io.foF2(39.5, -104.8, jun_noon));
+		chk("foE at night floors at 0.4 MHz", near(io.foE(39.74, -104.99, dec_midnight), 0.4, 1e-9));
+		chk("foF2 Denver: noon > midnight", io.foF2(39.74, -104.99, dec_noon) > io.foF2(39.74, -104.99, dec_midnight) + 3);
+		chk("foF2 Denver Dec noon SFI 150 in 8-12 MHz", io.foF2(39.74, -104.99, dec_noon) > 8 && io.foF2(39.74, -104.99, dec_noon) < 12);
+		chk("foF2 Denver Dec midnight SFI 150 in 3-5.5 MHz", io.foF2(39.74, -104.99, dec_midnight) > 3 && io.foF2(39.74, -104.99, dec_midnight) < 5.5);
+		chk("winter anomaly: Dec noon foF2 > Jun noon foF2 (SFI 150)", io.foF2(39.74, -104.99, dec_noon) > io.foF2(39.74, -104.99, jun_noon));
 		Drivers lo; lo.sfi = 70; ParametricIono iol(lo);
-		chk("foF2 rises with solar flux", io.foF2(39.5, -104.8, dec_noon) > iol.foF2(39.5, -104.8, dec_noon) + 2);
-		chk("foF2 Denver Dec noon SFI 70 in 4.5-7 MHz", iol.foF2(39.5, -104.8, dec_noon) > 4.5 && iol.foF2(39.5, -104.8, dec_noon) < 7);
+		chk("foF2 rises with solar flux", io.foF2(39.74, -104.99, dec_noon) > iol.foF2(39.74, -104.99, dec_noon) + 2);
+		chk("foF2 Denver Dec noon SFI 70 in 4.5-7 MHz", iol.foF2(39.74, -104.99, dec_noon) > 4.5 && iol.foF2(39.74, -104.99, dec_noon) < 7);
 		Drivers st8 = d; st8.kp = 8; ParametricIono ios(st8);
 		chk("Kp 8 lowers foF2 at high geomag latitude (Iceland)", ios.foF2(64, -20, dec_noon) < 0.85 * io.foF2(64, -20, dec_noon));
 		chk("Kp 8 leaves the geomagnetic equator alone", near(ios.foF2(0, -75, dec_noon), io.foF2(0, -75, dec_noon), 1e-9));
-		chk("hmF2 = Shimazaki 1490/M - 176 (321 km at M=3)", near(io.hmF2(39.5, -104.8, dec_noon), 1490.0 / 3 - 176, 1e-9));
+		chk("hmF2 = Shimazaki 1490/M - 176 (321 km at M=3)", near(io.hmF2(39.74, -104.99, dec_noon), 1490.0 / 3 - 176, 1e-9));
 		Drivers ov; ov.foF2_mhz = 6.5; ov.foE_mhz = 2.5; ov.hmF2_km = 280;
 		ParametricIono ioo(ov);
 		chk("foF2 override", ioo.foF2(10, 10, dec_noon) == 6.5);
@@ -97,8 +97,8 @@ int main()
 	chk("above-MUF: nothing beyond twice the MUF", above_muf_db(21, 10) >= 999);
 	chk("D absorption falls with frequency", d_absorption_db(3.6, 70, 100, 1) > 4 * d_absorption_db(14.3, 70, 100, 1));
 	chk("D absorption rises with obliquity", d_absorption_db(14.3, 5, 100, 1) > 3 * d_absorption_db(14.3, 80, 100, 1));
-	chk("D absorption index 0 at night", absorption_index(39.5, -104.8, dec_midnight) == 0);
-	chk("D absorption index > 0 at noon", absorption_index(39.5, -104.8, dec_noon) > 0.3);
+	chk("D absorption index 0 at night", absorption_index(39.74, -104.99, dec_midnight) == 0);
+	chk("D absorption index > 0 at noon", absorption_index(39.74, -104.99, dec_noon) > 0.3);
 	chk("ground wave: loss grows with range", groundwave_loss_db(7, 100) > groundwave_loss_db(7, 30) + 10);
 	chk("ground wave: worse at higher frequency", groundwave_loss_db(28, 50) > groundwave_loss_db(3.6, 50) + 15);
 	chk("ground wave >= free space", groundwave_loss_db(1.8, 1) >= fspl_db(1.8, 1) - 1e-9);
