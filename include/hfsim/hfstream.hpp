@@ -44,8 +44,10 @@ struct Stream {
 	std::vector<double> hilb;            // FIR Hilbert taps h[k], k = -L..L (odd k only nonzero)
 	std::vector<double> swf, swph;       // per sweeping-carrier: persistent instantaneous freq + phase
 	double last_srms = 0;                // last block's signal RMS (anchors absolute components during silent gaps)
+	uint64_t seed0;                      // seeds the crash generators (their own RNGs: the floor's draws do not change)
+	std::vector<CrashGen> crash;         // one per Channel::crashes entry
 
-	explicit Stream(const Channel &c, uint64_t seed = 0x1234) : ch(c), rng(seed) {}
+	explicit Stream(const Channel &c, uint64_t seed = 0x1234) : ch(c), rng(seed), seed0(seed) {}
 
 	void ensure_init() {
 		if (inited) return;
@@ -68,6 +70,7 @@ struct Stream {
 		swf.assign(ch.sweep.size(), 0.0);
 		swph.assign(ch.sweep.size(), 0.0);
 		for (size_t k = 0; k < ch.sweep.size(); k++) swf[k] = ch.sweep[k].f0;
+		for (size_t k = 0; k < ch.crashes.size(); k++) crash.emplace_back(ch.crashes[k], ch.fs, seed0 ^ (0xC7A5B3D1E9F02468ull + 0x9E3779B97F4A7C15ull * (k + 1)));
 	}
 
 	// Degrade m input samples in place-to-out. out may alias in.
@@ -155,7 +158,16 @@ struct Stream {
 			const double sigma = std::sqrt(ps * (fs / 2) / ch.ref_hz * std::pow(10.0, -ch.snr_db / 10.0) * ch.floor_ratio);
 			std::normal_distribution<double> g(0.0, 1.0);
 			std::uniform_real_distribution<double> u(0.0, 1.0);
-			for (size_t i = 0; i < m; i++) { double var = sigma * sigma * (u(rng) < ch.impulse.eps ? (1.0 + ch.impulse.gamma) : 1.0); y[i] += float(std::sqrt(var) * g(rng)); }
+			if (!ch.mains.on()) {
+				for (size_t i = 0; i < m; i++) { double var = sigma * sigma * (u(rng) < ch.impulse.eps ? (1.0 + ch.impulse.gamma) : 1.0); y[i] += float(std::sqrt(var) * g(rng)); }
+			} else {
+				for (size_t i = 0; i < m; i++) {
+					double var = sigma * sigma * (u(rng) < ch.impulse.eps ? (1.0 + ch.impulse.gamma) : 1.0) * ch.mains.gain(double(n + long(i)) / fs);
+					y[i] += float(std::sqrt(var) * g(rng));
+				}
+			}
+			// clustered crashes, each from its own generator (continuous across blocks)
+			for (auto &cg : crash) for (size_t i = 0; i < m; i++) y[i] += float(cg.next(sigma));
 		}
 
 		// memoryless RX front-end (stateful SSB/AGC omitted in streaming v1). Third-order IMD is SCALE-INVARIANT:

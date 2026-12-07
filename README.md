@@ -241,6 +241,9 @@ high-level knobs; see [`docs/`](docs/) for every field, its units, typical range
   power instead, a constant floor as on a real band.
 - **Impulsive QRN** — `ImpulsiveNoise::eps` (impulse probability per sample, ~0.005–0.1) and `gamma`
   (impulse/background power ratio, ~100–1000+). `eps = 0` ⇒ pure AWGN.
+- **Static crashes** — `Channel::crashes`, a list of `CrashNoise` (Poisson flashes of clustered crashes,
+  each a decaying burst; heavy-tailed peaks), and `Channel::mains` (`MainsModulation`: the floor swelling
+  with the mains cycle, fitted to 80/160 m recordings). See [`docs/noise.md`](docs/noise.md).
 - **Interference** — `CwCarrier{hz, amp}`, `PowerlineComb{base_hz, f_lo, f_hi, amp, rolloff}`,
   `SweepingCarrier{f0, f1, sweep_hz_per_s, amp}`; push as many as you like into `Channel::{cw,comb,sweep}`.
 - **Propagation** — `Propagation::paths` (multipath taps, each with `delay` + `doppler_hz`; use the
@@ -252,7 +255,9 @@ high-level knobs; see [`docs/`](docs/) for every field, its units, typical range
 - **Streaming** — `Stream::lookahead` (samples of added latency for an accurate Hilbert transform; default 0).
 - **Record-and-replay** — `Channel::recorded_noise` (inject a real off-air capture, scaled to the floor).
 - **Scenario presets** — `Channel::quiet_rural / residential / noisy_urban / polar_flutter /
-  nvis_nearby_storm`, each a fully-configured `Channel` you can tune further.
+  nvis_nearby_storm`, and the crash versions `nvis_crashes / urban_crashes`, each a fully-configured
+  `Channel` you can tune further; `Channel::by_name(name, fs, out)` looks one up by name.
+  `examples/noisegen` writes a preset's noise to a file to measure it.
 
 ## Accuracy caveats and the accuracy gate
 
@@ -261,6 +266,8 @@ approximations:
 
 - Impulsive noise is a **2-component** Gaussian mixture (the `m ∈ {0, ≥1}` truncation of Middleton
   Class A), adequate to drive impulse-robust receiver design but not yet matched to a measured APD.
+  The clustered crash model's storm parameters are from the literature; only its mains modulation is
+  fitted to recordings (none of which has storm static yet).
 - The noise floor uses **approximate** ITU-R P.372 man-made `Fam` coefficients, not the full tables.
 - Fading is **Watterson** (the standard mid-latitude narrowband model); the Doppler-shift, Faraday,
   fade-event and scatter extras are practical approximations.
@@ -286,7 +293,8 @@ Still to do before a standalone public release:
 
 - **Pass the accuracy gate** (above) — the gating item.
 - Fuller models: multi-term Middleton mixture; full P.372 tables → background power per band/hour/season;
-  measured scattering functions; burst/clustered QRN state.
+  measured scattering functions; fit the crash model (`CrashNoise`, done 2026-12-07 from the literature)
+  to a recording of storm static.
 - Oscillator imperfections (phase noise, drift, dynamic frequency offset at both ends).
 - Record-and-replay capture tooling (IQ capture → `recorded_noise`).
 - `Stream`: the SSB filter and AGC in streaming form; interference-amplitude anchoring in the batch path;

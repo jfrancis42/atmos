@@ -14,6 +14,7 @@
 #pragma once
 #include <cmath>
 #include <random>
+#include <string>
 #include <vector>
 #include "hfsim/hffade.hpp"
 #include "hfsim/hfnoise.hpp"
@@ -37,6 +38,8 @@ struct Channel {
 
 	Propagation prop;                   // multipath/fade/Doppler/polarization/events/scatter
 	ImpulsiveNoise impulse;             // QRN (eps=0 => none)
+	std::vector<CrashNoise> crashes;    // clustered static crashes (empty => none), on top of `impulse`
+	MainsModulation mains;              // the floor's power swells with the mains cycle (hz=0 => off)
 	std::vector<CwCarrier> cw;          // in-band carriers / tuner-uppers
 	std::vector<PowerlineComb> comb;    // PLC / mains-harmonic combs
 	std::vector<SweepingCarrier> sweep; // OTH radar / ionosonde sweeps
@@ -65,9 +68,20 @@ struct Channel {
 			const double sigma = std::sqrt(ps * (fs / 2) / ref_hz * std::pow(10.0, -snr_db / 10.0) * floor_ratio);
 			std::normal_distribution<double> g(0.0, 1.0);
 			std::uniform_real_distribution<double> u(0.0, 1.0);
-			for (auto &v : y) {
-				double var = sigma * sigma * (u(r) < impulse.eps ? (1.0 + impulse.gamma) : 1.0);  // AWGN + QRN in one draw
-				v += float(std::sqrt(var) * g(r));
+			if (!mains.on()) {
+				for (auto &v : y) {
+					double var = sigma * sigma * (u(r) < impulse.eps ? (1.0 + impulse.gamma) : 1.0);  // AWGN + QRN in one draw
+					v += float(std::sqrt(var) * g(r));
+				}
+			} else {
+				for (size_t i = 0; i < y.size(); i++) {
+					double var = sigma * sigma * (u(r) < impulse.eps ? (1.0 + impulse.gamma) : 1.0) * mains.gain(double(i) / fs);
+					y[i] += float(std::sqrt(var) * g(r));
+				}
+			}
+			for (const auto &cn : crashes) {   // own generators: the floor's draws above are unchanged
+				CrashGen cg(cn, fs, r());
+				for (auto &v : y) v += float(cg.next(sigma));
 			}
 		}
 		// 3b) record-and-replay: inject a real captured noise/QRM segment (scaled to the floor)
@@ -149,6 +163,52 @@ struct Channel {
 		c.impulse = ImpulsiveNoise(0.08, 800.0); // close lightning: frequent, very strong impulses
 		return c;
 	}
+
+	// --- Crash-model presets (2026-12-07): clustered static crashes (CrashNoise) and mains-synchronous
+	// floor modulation (MainsModulation) in place of the i.i.d. impulses, otherwise the same channels as the
+	// presets they are named after. See docs/presets.md and docs/noise.md for the sources of each number.
+
+	// nvis_nearby_storm with the storm as crashes: an active cell within ~20 km (one flash every 4 s,
+	// 4 crashes per flash, median crash 30 dB over the floor) plus the frequent weak sferics of distant
+	// storms (20 a second, 6 dB). Literature-parameterised (no recording with storm static yet).
+	static Channel nvis_crashes(double fs = 9600) {
+		Channel c = nvis_nearby_storm(fs);
+		c.impulse = ImpulsiveNoise(0.0, 0.0);
+		CrashNoise near; near.flash_rate = 0.25; near.strokes_mean = 4; near.stroke_gap_ms = 60;
+		near.peak_db = 30; near.peak_sd_db = 6; near.peak_max_db = 50; near.subsequent_db = -6;
+		near.decay_ms = 4; near.decay_sd = 0.6; near.rise_ms = 0.3;
+		CrashNoise far; far.flash_rate = 20; far.strokes_mean = 1;
+		far.peak_db = 6; far.peak_sd_db = 5; far.peak_max_db = 30; far.decay_ms = 1.5; far.decay_sd = 0.5; far.rise_ms = 0.2;
+		c.crashes = {near, far};
+		return c;
+	}
+
+	// noisy_urban with its impulses as crashes: distant-storm sferics (5 a second, 12 dB, some flashes of
+	// several) and the mains-synchronous floor of the 80 m recordings (60 Hz, 7 dB peak to trough). The
+	// comb, the tuner-upper carrier, the fading and the front end are noisy_urban's.
+	static Channel urban_crashes(double fs = 9600) {
+		Channel c = noisy_urban(fs);
+		c.impulse = ImpulsiveNoise(0.0, 0.0);
+		CrashNoise far; far.flash_rate = 3; far.strokes_mean = 2; far.stroke_gap_ms = 60;
+		far.peak_db = 12; far.peak_sd_db = 6; far.peak_max_db = 40; far.decay_ms = 2; far.decay_sd = 0.6; far.rise_ms = 0.2;
+		c.crashes = {far};
+		c.mains.hz = 60; c.mains.depth_db = 7;
+		return c;
+	}
+
+	// The presets by name (the names above, plus "nvis" for nvis_nearby_storm). False for an unknown name.
+	static bool by_name(const std::string &name, double fs, Channel &out) {
+		if (name == "quiet_rural") out = quiet_rural(fs);
+		else if (name == "residential") out = residential(fs);
+		else if (name == "noisy_urban") out = noisy_urban(fs);
+		else if (name == "polar_flutter") out = polar_flutter(fs);
+		else if (name == "nvis_nearby_storm" || name == "nvis") out = nvis_nearby_storm(fs);
+		else if (name == "nvis_crashes") out = nvis_crashes(fs);
+		else if (name == "urban_crashes") out = urban_crashes(fs);
+		else return false;
+		return true;
+	}
 };
+#define HFSIM_HAS_PRESET_BY_NAME 1
 
 }  // namespace hfsim

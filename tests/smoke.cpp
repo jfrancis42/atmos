@@ -167,6 +167,32 @@ int main()
 		                     : "Stream (block-anchored): noise and interference persist after a transmission");
 	}
 
+	// Crash model (2026-12-07): crashes add on top of the floor without changing the floor's draws, arrive in
+	// clusters, and the mains modulation keeps the floor's average power.
+	{
+		auto run = [](hfsim::Channel ch, std::vector<float> &out) {
+			ch.noise_ref_power = 1.0; ch.interf_ref_rms = 1.0; ch.snr_db = 25; ch.cw.clear(); ch.comb.clear();
+			ch.clip_lim = 1e9; ch.intermod_k = 0;
+			hfsim::Stream st(ch, 99);
+			out.assign(size_t(60 * kFs), 0.f);
+			for (size_t i = 0; i < out.size(); i += 64) st.process(&out[i], &out[i], 64);
+		};
+		hfsim::Channel base = hfsim::Channel::nvis_crashes(kFs);
+		hfsim::Channel nocr = base; nocr.crashes.clear();
+		std::vector<float> a, b; run(base, a); run(nocr, b);
+		double floor_p = 0, diff_p = 0; long big = 0, same = 0;
+		for (size_t i = 0; i < a.size(); i++) { floor_p += double(b[i]) * b[i]; const double d = double(a[i]) - b[i]; diff_p += d * d; if (std::fabs(d) > 10 * std::sqrt(floor_p / double(i + 1))) big++; if (a[i] == b[i]) same++; }
+		const double ratio = diff_p / floor_p;
+		double e2 = 0; for (auto &c : base.crashes) e2 += c.mean_power_ratio();
+		check(all_finite(a) && big > 0, "CrashNoise: crashes present, finite");
+		check(ratio > 0.3 * e2 && ratio < 3.0 * e2, "CrashNoise: crash power near mean_power_ratio()");
+		check(same > long(a.size() / 4), "CrashNoise: the floor's draws are unchanged (identical output between crashes)");
+		hfsim::Channel m = hfsim::Channel::quiet_rural(kFs); m.mains.hz = 60; m.mains.depth_db = 7;
+		std::vector<float> c0, c1; run(hfsim::Channel::quiet_rural(kFs), c0); run(m, c1);
+		const double pr = rms(c1) / rms(c0);
+		check(pr > 0.97 && pr < 1.03, "MainsModulation keeps the floor's average power");
+	}
+
 	std::printf("\n%s (%d failure%s)\n", failures ? "SMOKE TEST FAILED" : "SMOKE TEST PASSED",
 	            failures, failures == 1 ? "" : "s");
 	return failures ? 1 : 0;
