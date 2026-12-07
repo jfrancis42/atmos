@@ -48,7 +48,7 @@ The floor column is `NoiseFloor::power_ratio(f_MHz, env)` referenced to `QuietRu
   The crash parameters are from the lightning literature, not fitted (no storm recording yet); the
   mains modulation of `urban_crashes` is fitted to 80 m recordings. **The S/N means less noise here:** the
   i.i.d. presets add +18 dB (`nvis_nearby_storm`) and +12 dB (`noisy_urban`) of average power on top of
-  the floor that `snr_db` sets; the crash presets add about +6 dB and +2 dB, concentrated in the crashes.
+  the floor that `snr_db` sets; the crash presets add about +6 dB and +1 dB, concentrated in the crashes.
   Measured through a 300-3000 Hz filter at `snr_db` 25 (300 s, `examples/noisegen`):
 
   | Preset | kurtosis | `Vd` dB | APD dB over rms at 1 % / 0.1 % / 0.01 % | events > 15 dB over median | inter-arrival CV, Fano (Poisson 1, 1) |
