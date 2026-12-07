@@ -15,6 +15,7 @@ tests/server_test
 server/atmos-server
 examples/atmos-client
 examples/proptable
+examples/noisegen
 
 # Editor / OS cruft
 *.swp
