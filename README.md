@@ -1,5 +1,7 @@
 # atmos — a realistic HF channel simulator (C++17, header-only)
 
+**Version 0.2.0** (2026-12-07; `ATMOS_VERSION` in `include/hfsim/version.hpp`). See [Changes](#changes).
+
 > **STATUS: pre-release.** This is a working, self-contained library, but it has **not yet
 > passed its accuracy gate** (validation against recorded real off-air HF). Treat the numbers as
 > *plausible stress conditions*, not calibrated truth, and **expect APIs and defaults to change.**
@@ -307,6 +309,18 @@ Still to do before a standalone public release:
   through the `IonoSource` hook; validation of the propagation against VOACAP/P.533 and on-air
   statistics; a LAN-only deployment.
 - A frozen public API and versioned releases.
+
+## Changes
+
+- **0.2.0 (2026-12-07)** — Clustered static crashes (`CrashNoise`: Poisson flashes of crash clusters, each a
+  decaying burst with heavy-tailed peaks) and a mains-synchronous noise floor (`MainsModulation`, fitted to
+  80/160 m recordings); presets `nvis_crashes` and `urban_crashes`; `Channel::by_name` (with
+  `HFSIM_HAS_PRESET_BY_NAME`) so hosts pick up new presets by name. The older presets are bit-identical.
+  Note: the older `nvis` / `noisy_urban` static, through a 3 kHz filter, is a continuous rough floor 12–18 dB
+  above the stated S/N rather than distinct crashes; use the crash presets to test impulse handling.
+  Version header added. The networked multi-station server (flavor 2, stages 1–2) and its docs are included.
+- **0.1.0** — Everything before version numbers: the local channel (Watterson fading, Doppler, QRN/QRM/PLC,
+  SSB filter and AGC, recorded-noise replay, presets), renamed from `hf-channel-sim` on 2026-12-04.
 
 ## Provenance
 

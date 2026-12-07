@@ -12,6 +12,7 @@
 // Channel instances (different seeds/params) — critical for honest ARQ testing (the ACK path can be worse).
 // RECORD-AND-REPLAY: set `recorded_noise` to a real off-air capture to inject ground-truth noise/QRM.
 #pragma once
+#include "version.hpp"
 #include <cmath>
 #include <random>
 #include <string>
