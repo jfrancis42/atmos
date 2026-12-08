@@ -1,6 +1,6 @@
 # atmos — a realistic HF channel simulator (C++17, header-only)
 
-**Version 0.2.0** (2026-12-07; `ATMOS_VERSION` in `include/hfsim/version.hpp`). See [Changes](#changes).
+**Version 0.2.1** (2026-12-08; `ATMOS_VERSION` in `include/hfsim/version.hpp`). See [Changes](#changes).
 
 > **STATUS: pre-release.** This is a working, self-contained library, but it has **not yet
 > passed its accuracy gate** (validation against recorded real off-air HF). Treat the numbers as
@@ -317,6 +317,9 @@ Still to do before a standalone public release:
 
 ## Changes
 
+- **0.2.1 (2026-12-08)** — The client library (`include/atmos/client.hpp`) also builds on Windows (Winsock 2,
+  MinGW-w64 or MSVC; link `ws2_32`), for atmos-radio's Windows build. The POSIX code path behaves as before;
+  the server is unchanged (Linux only).
 - **0.2.0 (2026-12-07)** — Clustered static crashes (`CrashNoise`: Poisson flashes of crash clusters, each a
   decaying burst with heavy-tailed peaks) and a mains-synchronous noise floor (`MainsModulation`, fitted to
   80/160 m recordings); presets `nvis_crashes` and `urban_crashes`; `Channel::by_name` (with
