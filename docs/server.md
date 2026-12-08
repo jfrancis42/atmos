@@ -48,6 +48,21 @@ atmos-server --now --khz 14300 --bind 0.0.0.0
 sunspot number from NOAA SWPC (see *Space weather* below). Anything given explicitly (`--sfi 150`) wins
 over the fetched value.
 
+## In a container
+
+`Containerfile` (repository root) builds atmos-server on Debian 13 and runs it as an unprivileged user,
+with the SWPC cache in `/state`:
+
+```
+podman build -t atmos-server -f Containerfile .
+podman run -d --name atmos -p 7373:7373 -v atmos-cache:/state atmos-server
+podman run -d --name atmos -p 7373:7373 atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2 \
+    --khz 7100 --bind 0.0.0.0 --cache /state      # options after the image replace the default command
+```
+
+The default command is `--now --khz 14300 --bind 0.0.0.0 --port 7373 --cache /state --threads 3`.
+There is no authentication: publish the port only where every client may use it.
+
 ## Options
 
 | option | default | meaning |

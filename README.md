@@ -203,6 +203,11 @@ space-weather sources and fallback, the measured CPU cost (~0.7 % of a core per 
 default cap of 16 needs ~1.7 cores even with every station keyed) and what is untested are in
 [`docs/server.md`](docs/server.md). No authentication: bind it to loopback or a LAN address only.
 
+A `Containerfile` in the repository root builds the server into an image (`podman build -t atmos-server
+-f Containerfile .`; `podman run -d -p 7373:7373 -v atmos-cache:/state atmos-server`). By default the
+container models 14300 kHz as it is right now (`--now`); give other server options after the image
+name to change that.
+
 ## Signal levels and scaling
 
 The channel is scale-invariant: a caller feeding ±8000-scale samples gets the same relative degradation
