@@ -2,6 +2,13 @@
 
 **Version 2.0.1** (2026-12-09; `ATMOS_VERSION` in `include/hfsim/version.hpp`). See [Changes](#changes).
 
+**Two repositories.** This one, **atmos**, is the simulator: the library and `atmos-server` (the shared
+simulated band), with packages on its [releases page](https://github.com/jfrancis42/atmos/releases).
+**[atmos-radio](https://github.com/jfrancis42/atmos-radio)** is the simulated SSB/AM/CW transceiver you talk
+through it with, with its own [releases](https://github.com/jfrancis42/atmos-radio/releases) (Linux `.deb`
+and AppImage for x86_64 and arm64, and a Windows zip). To talk to someone you need an atmos server
+(yours or someone else's) and atmos-radio on each end.
+
 > This is a working, self-contained library, but it has **not yet
 > passed its accuracy gate** (validation against recorded real off-air
 > HF). Treat the numbers as *plausible stress conditions*, not
