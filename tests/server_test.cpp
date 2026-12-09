@@ -58,7 +58,8 @@ struct Server {
 			::dup2(pfd[1], 1);
 			::close(pfd[0]); ::close(pfd[1]);
 			if (!std::getenv("SERVER_TEST_VERBOSE")) { const int dn = ::open("/dev/null", O_WRONLY); if (dn >= 0) ::dup2(dn, 2); }
-			std::vector<std::string> args = {"../server/atmos-server", "--bind", "127.0.0.1", "--port", "0", "--threads", "1", "--no-web", "--status-every", "1"};
+			std::vector<std::string> args = {"../server/atmos-server", "--bind", "127.0.0.1", "--port", "0", "--threads", "1", "--no-web", "--status-every", "1",
+			                                 "--station-loss", "0"};   // compared against hfprop as derived
 			args.insert(args.end(), extra.begin(), extra.end());
 			std::vector<char *> av;
 			for (auto &a : args) av.push_back(const_cast<char *>(a.c_str()));

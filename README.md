@@ -495,6 +495,20 @@ Still to do before a standalone public release:
 
 ## Changes
 
+- **2.0.2 (unreleased)** — Security, after an audit before going public. **Read-only without a password,
+  read/write with one:** `--web-public-reads` with a login as before, plus **`--tx-password`**: anyone may
+  register and listen, only stations with the password may transmit (others are receive-only,
+  `tx_allowed: false`). Anyone without the admin login sees other stations' **positions rounded to 0.1°**
+  and distances to 10 km. Fixed: a huge Yagi azimuth in a registration hung the mixer for good (every
+  antenna number is now range-checked, and JSON numbers must be finite). New limits: 8 connections and
+  `--max-per-address` (4) stations per client address, 10 failed credentials in 5 minutes hold an address
+  off for 5 minutes, `--restart-min-interval` (10 s, was 3). **`--trusted-proxy`** for running behind nginx
+  (its `X-Forwarded-For` names the client), **`--allowed-host`** against DNS rebinding on an open server;
+  anonymous reads no longer show server paths; safer cache-file writes. `docs/server.md` has an nginx
+  example with TLS. **More realistic signal levels:** every received signal is 9.5 dB weaker by default
+  (`--station-loss`, the offset measured against ~150 million WSPR spots: real feedlines, grounds and antennas
+  against ideal ones), so strong stations carry audible static under the voice. `atmos-client --agc`, a
+  receiver AGC; the net demo's `listen.sh` uses it (without it the static between overs was inaudible).
 - **2.0.1 (2026-12-09)** — Packaging: an **AppImage** of the server and its tools beside the `.deb`
   (`packaging/build-appimage.sh`; subcommands `client`, `proptable`, `nvis-net`, `listen`, `examples`).
   atmos-server's live fetches (SWPC, KC2G) honour **`ATMOS_CA_BUNDLE`** or **`SSL_CERT_FILE`** as the CA

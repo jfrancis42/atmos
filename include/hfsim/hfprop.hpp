@@ -85,6 +85,11 @@ struct Drivers {
 	// Sporadic-E random patch field (used only when foEs_mhz <= 0). es_random = false => no Es at all.
 	bool es_random = true;
 	uint64_t es_seed = 1;
+	// Real stations against the model's ideal ones: a loss taken off every received signal (feedline, ground,
+	// compromise antennas, the gap between a P.372 noise category and a real house). 0 here, the model as
+	// derived; atmos-server and proptable default to 9.5 dB, the offset measured against ~150 million WSPR
+	// spots (docs/propagation.md, Validation: +8 to +11 dB on every band).
+	double station_loss_db = 0;
 
 	// R12 from SFI when not given: R = sqrt(93918.4 + 1117.3 * SFI) - 406.37  (inverse of the ITU-R P.371
 	// relation SFI = 63.7 + 0.728 R + 0.00089 R^2). Clamped at 0 (SFI < ~64).
@@ -684,7 +689,7 @@ struct Model {
 
 private:
 	void finish(Link &L, Mode &m) const {
-		m.prx_dbm = L.tx_dbm + m.gt_dbi + m.gr_dbi - m.loss_db;
+		m.prx_dbm = L.tx_dbm + m.gt_dbi + m.gr_dbi - m.loss_db - drv.station_loss_db;
 		m.snr_db = m.prx_dbm - L.noise.total_dbm;
 		L.modes.push_back(m);
 	}

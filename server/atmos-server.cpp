@@ -153,6 +153,7 @@ struct Settings {
 	double foF2 = 0, foE = 0, hmF2 = 0, foEs = 0, muf3000 = 0;   // ionosphere overrides, <= 0 => model
 	bool es_random = true;
 	uint64_t es_seed = 1;
+	double station_loss = 9.5;                  // dB off every received signal (--station-loss), see Drivers
 	IonoModel iono_model = IonoModel::Ccir;     // ionosphere climatology (docs/propagation.md)
 	bool iono_live = true;                      // with the SWPC source: KC2G eSSN and ionosonde corrections
 };
@@ -1251,7 +1252,7 @@ static void apply_settings_locked(Shared &sh)
 	const atmos::swpc::SpaceWeather *sw = s.wx_swpc && sh.have_sw ? &sh.sw : nullptr;
 	Drivers d;
 	d.foF2_mhz = s.foF2; d.foE_mhz = s.foE; d.hmF2_km = s.hmF2; d.foEs_mhz = s.foEs; d.muf3000_mhz = s.muf3000;
-	d.es_random = s.es_random; d.es_seed = s.es_seed;
+	d.es_random = s.es_random; d.es_seed = s.es_seed; d.station_loss_db = s.station_loss;
 	Json w = Json::object();
 	auto pick = [&](int k, const char *name, bool set, double manual, const atmos::swpc::Value *v, double &dst) {
 		std::string src, kind;
@@ -1579,6 +1580,7 @@ struct Web {
 		}
 		j.set("iono", io);
 		j.set("sporadic_e", Json::object().set("random", set.es_random).set("seed", double(set.es_seed)).set("fixed_foEs", opt(set.foEs)));
+		j.set("station_loss_db", set.station_loss);
 
 		Json sa = Json::array();
 		for (auto &e : snap.st) {
@@ -2358,6 +2360,9 @@ static void usage()
 	    "  --max-per-address N   live stations one client address may register (default 4; 0 = no limit;\n"
 	    "                        the admin login/token is exempt)\n"
 	    "  --restart-min-interval S  least seconds between two band restarts or frequency changes (default 10)\n"
+	    "  --station-loss DB     taken off every received signal: real stations' feedlines, grounds and\n"
+	    "                        antennas against the model's ideal ones (default 9.5, fitted to WSPR;\n"
+	    "                        0 = the bare propagation model)\n"
 	    "  --tx-password P       anyone may register and listen, but a station transmits only if it\n"
 	    "                        registered with \"X-Atmos-TX-Password: P\" (or the admin login/token);\n"
 	    "                        without it, it is receive-only (also $ATMOS_TX_PASSWORD)\n"
@@ -2370,6 +2375,7 @@ static void usage()
 int main(int argc, char **argv)
 {
 	Config cfg;
+	cfg.drv.station_loss_db = 9.5;   // real stations, not ideal ones (Drivers::station_loss_db; --station-loss 0 = the bare model)
 	std::string state_path, web_password_file;
 	std::string wx_mode = "manual";
 	bool now = false, utc_given = false;
@@ -2398,6 +2404,7 @@ int main(int argc, char **argv)
 		else if (a == "--iono-model") { if (!parse_iono_model(need(i), cfg.drv.model)) { std::fprintf(stderr, "atmos-server: --iono-model takes ccir, ursi or parametric\n"); return 2; } }
 		else if (a == "--no-iono-live") cfg.iono_live = false;
 		else if (a == "--es-seed") cfg.drv.es_seed = std::strtoull(need(i), nullptr, 10);
+		else if (a == "--station-loss") cfg.drv.station_loss_db = std::atof(need(i));
 		else if (a == "--cache") cfg.cache_dir = need(i);
 		else if (a == "--bind") cfg.bind = need(i);
 		else if (a == "--port") cfg.port = std::atoi(need(i));
@@ -2501,7 +2508,7 @@ int main(int argc, char **argv)
 		s.sfi = cfg.drv.sfi; s.kp = cfg.drv.kp; s.ssn = cfg.drv.ssn;
 		s.sfi_set = cfg.sfi_set; s.kp_set = cfg.kp_set; s.ssn_set = cfg.ssn_set;
 		s.foF2 = cfg.drv.foF2_mhz; s.foE = cfg.drv.foE_mhz; s.hmF2 = cfg.drv.hmF2_km; s.foEs = cfg.drv.foEs_mhz; s.muf3000 = cfg.drv.muf3000_mhz;
-		s.es_random = cfg.drv.es_random; s.es_seed = cfg.drv.es_seed;
+		s.es_random = cfg.drv.es_random; s.es_seed = cfg.drv.es_seed; s.station_loss = cfg.drv.station_loss_db;
 		s.iono_model = cfg.drv.model; s.iono_live = cfg.iono_live;
 	}
 	// SWPC: fetch at startup in swpc mode; otherwise read the cache only, so the web page can show the last
