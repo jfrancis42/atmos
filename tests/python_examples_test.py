@@ -41,7 +41,7 @@ def start_server(extra, cache):
     env = dict(os.environ)
     for v in ("ATMOS_WEB_TOKEN", "ATMOS_WEB_USER", "ATMOS_WEB_PASSWORD", "ATMOS_STATION_PASSWORD"):
         env.pop(v, None)
-    p = subprocess.Popen([SERVER, "--bind", "127.0.0.1", "--port", "0", "--threads", "1", "--restart-min-interval", "3",
+    p = subprocess.Popen([SERVER, "--bind", "127.0.0.1", "--port", "0", "--threads", "1", "--restart-min-interval", "3", "--station-loss", "0",
                           "--cache", cache, "--utc", "2026-12-06 18:00", "--no-es"] + extra,
                          stdout=subprocess.PIPE, stderr=None if os.environ.get("PY_TEST_VERBOSE") else subprocess.DEVNULL, env=env, text=True)
     port = int(p.stdout.readline().split()[2])

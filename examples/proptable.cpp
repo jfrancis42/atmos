@@ -7,7 +7,7 @@
 //   ./proptable                       the built-in sanity table (Denver to London / Seattle / a station
 //                                     150 km away, 3.6-28.4 MHz, day and night, SFI 70 and 150)
 //   ./proptable --from LAT,LON --to LAT,LON --khz 14300 --utc "2026-12-06 16:00"
-//               [--station-loss 9.5] [--sfi 120] [--ssn R] [--kp 2] [--foF2 MHz] [--foE MHz] [--hmF2 km] [--foEs MHz]
+//               [--station-loss 15] [--sfi 120] [--ssn R] [--kp 2] [--foF2 MHz] [--foE MHz] [--hmF2 km] [--foEs MHz]
 //               [--muf3000 MHz] [--no-es] [--es-seed N]
 //               [--tx-ant dipole|vertical|yagi|loop|iso] [--tx-h M] [--rx-ant ...] [--rx-h M]
 //               [--tx-w 100] [--rx-noise business|residential|rural|quiet]
@@ -117,7 +117,7 @@ int main(int argc, char **argv)
 	bool have_a = false, have_b = false;
 	double khz = 14300, t = utc_seconds(2026, 12, 6, 16);
 	Drivers d;
-	d.station_loss_db = 9.5;   // as atmos-server: real stations, not ideal ones (--station-loss 0 = the bare model)
+	d.station_loss_db = 15;   // as atmos-server: real stations, not ideal ones (--station-loss 0 = the bare model)
 	const char *tx_ant = "dipole", *rx_ant = "dipole"; double tx_h = -1, rx_h = -1;
 	for (int i = 1; i < argc; i++) {
 		std::string k = argv[i];

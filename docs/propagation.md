@@ -360,9 +360,11 @@ WSPR medians for 30/20 m within 300 km, where WSPR shows the bands open by day: 
 toward VOACAP for short paths.** Night medians are survivor-biased (spot counts fall 10–20× at night on
 40 m within 600 km: only the strong paths decode), so they were not used.
 
-**The offset is applied (2.0.2):** atmos-server and proptable take **9.5 dB** (`--station-loss`, the middle
-of the measured +8 to +11 dB) off every received signal by default, so a 100 W NVIS contact sounds like one
-between real stations, with audible static under the voice, rather than an ideal pair. The library default
+**The offset is applied (2.0.2):** atmos-server and proptable take **15 dB** (`--station-loss`) off every
+received signal by default. That is the measured +8 to +11 dB raised by ear: at 9.5 dB a 40 m NVIS net
+still sounded too clean to an operator who works that net, and WSPR medians overstate typical signals
+because only decoded spots are counted. **The extra 5 dB is a judgement, not a measurement.** The aim is that a 100 W NVIS contact sounds like
+one between real stations, with audible static under the voice, rather than an ideal pair. The library default
 (`Drivers::station_loss_db`) stays 0, the model as derived; the VOACAP and server calibration tests use 0.
 
 ## Accuracy and known weaknesses

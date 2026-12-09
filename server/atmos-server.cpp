@@ -153,7 +153,7 @@ struct Settings {
 	double foF2 = 0, foE = 0, hmF2 = 0, foEs = 0, muf3000 = 0;   // ionosphere overrides, <= 0 => model
 	bool es_random = true;
 	uint64_t es_seed = 1;
-	double station_loss = 9.5;                  // dB off every received signal (--station-loss), see Drivers
+	double station_loss = 15;                   // dB off every received signal (--station-loss), see Drivers
 	IonoModel iono_model = IonoModel::Ccir;     // ionosphere climatology (docs/propagation.md)
 	bool iono_live = true;                      // with the SWPC source: KC2G eSSN and ionosonde corrections
 };
@@ -2361,7 +2361,7 @@ static void usage()
 	    "                        the admin login/token is exempt)\n"
 	    "  --restart-min-interval S  least seconds between two band restarts or frequency changes (default 10)\n"
 	    "  --station-loss DB     taken off every received signal: real stations' feedlines, grounds and\n"
-	    "                        antennas against the model's ideal ones (default 9.5, fitted to WSPR;\n"
+	    "                        antennas against the model's ideal ones (default 15: WSPR offset + ear;\n"
 	    "                        0 = the bare propagation model)\n"
 	    "  --tx-password P       anyone may register and listen, but a station transmits only if it\n"
 	    "                        registered with \"X-Atmos-TX-Password: P\" (or the admin login/token);\n"
@@ -2375,7 +2375,7 @@ static void usage()
 int main(int argc, char **argv)
 {
 	Config cfg;
-	cfg.drv.station_loss_db = 9.5;   // real stations, not ideal ones (Drivers::station_loss_db; --station-loss 0 = the bare model)
+	cfg.drv.station_loss_db = 15;    // real stations, not ideal ones (Drivers::station_loss_db; --station-loss 0 = the bare model)
 	std::string state_path, web_password_file;
 	std::string wx_mode = "manual";
 	bool now = false, utc_given = false;

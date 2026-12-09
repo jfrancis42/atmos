@@ -87,8 +87,8 @@ struct Drivers {
 	uint64_t es_seed = 1;
 	// Real stations against the model's ideal ones: a loss taken off every received signal (feedline, ground,
 	// compromise antennas, the gap between a P.372 noise category and a real house). 0 here, the model as
-	// derived; atmos-server and proptable default to 9.5 dB, the offset measured against ~150 million WSPR
-	// spots (docs/propagation.md, Validation: +8 to +11 dB on every band).
+	// derived; atmos-server and proptable default to 15 dB: the +8 to +11 dB measured against ~150 million
+	// WSPR spots (docs/propagation.md, Validation), raised by ear (WSPR medians count only decoded spots).
 	double station_loss_db = 0;
 
 	// R12 from SFI when not given: R = sqrt(93918.4 + 1117.3 * SFI) - 406.37  (inverse of the ITU-R P.371

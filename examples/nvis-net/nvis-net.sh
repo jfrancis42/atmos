@@ -18,6 +18,7 @@
 #   ./nvis-net.sh --at 08:00               in winter, 40 m NVIS opens around 09:00: expect static
 #   ./nvis-net.sh --record net.wav         to a WAV instead of the speakers (no sound card or window)
 #   ./nvis-net.sh --audio-out "USB"        your radio's speaker/microphone devices (atmos-radio --list-audio)
+#   ./nvis-net.sh --station-loss 20        weaker signals, more static (default 15 dB; 0 = the bare model)
 #   ./nvis-net.sh --no-radio               don't use atmos-radio: atmos-client and listen.sh
 #   ./nvis-net.sh --no-listen              no listener: connect your own client to 127.0.0.1:7374
 #   ./nvis-net.sh --install-piper          set up Piper voices (python3 venv + an 80 MB model), then run
@@ -45,7 +46,7 @@ RADIO_BIN=$(command -v atmos-radio || true)
 [ -n "$RADIO_BIN" ] || { [ -x "$ROOT/../atmos-radio/atmos-radio" ] && RADIO_BIN=$ROOT/../atmos-radio/atmos-radio; }
 
 NET=$HERE/douglas-county.net KHZ=7242 AT=10:00 DATE= TZ_NAME=America/Denver PORT=7374
-LISTEN=1 RECORD= RENDER_ONLY=0 INSTALL_PIPER=0 LLAT=39.39 LLON=-104.75 LNOISE=rural USE_RADIO=1 AIN= AOUT=
+LISTEN=1 RECORD= RENDER_ONLY=0 INSTALL_PIPER=0 LLAT=39.39 LLON=-104.75 LNOISE=rural USE_RADIO=1 AIN= AOUT= SLOSS=
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--net) NET=$2; shift ;;
@@ -57,6 +58,7 @@ while [ $# -gt 0 ]; do
 	--no-listen) LISTEN=0 ;;
 	--no-radio) USE_RADIO=0 ;;
 	--audio-in) AIN=$2; shift ;;
+	--station-loss) SLOSS=$2; shift ;;
 	--audio-out) AOUT=$2; shift ;;
 	--record) RECORD=$2; shift ;;
 	--listen-lat) LLAT=$2; shift ;;
@@ -64,7 +66,7 @@ while [ $# -gt 0 ]; do
 	--listen-noise) LNOISE=$2; shift ;;
 	--render-only) RENDER_ONLY=1 ;;
 	--install-piper) INSTALL_PIPER=1 ;;
-	-h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+	-h|--help) sed -n '2,33p' "$0"; exit 0 ;;
 	*) echo "nvis-net.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
 	esac
 	shift
@@ -168,7 +170,7 @@ cleanup() {
 trap 'cleanup; exit 130' INT TERM
 trap cleanup EXIT
 
-"$SERVER_BIN" --khz "$SERVER_KHZ" --utc "$UTC" --wx swpc --cache "${XDG_CACHE_HOME:-$HOME/.cache}/atmos" --bind 127.0.0.1 --port "$PORT" > "$CACHE/server.log" 2>&1 &
+"$SERVER_BIN" --khz "$SERVER_KHZ" --utc "$UTC" ${SLOSS:+--station-loss "$SLOSS"} --wx swpc --cache "${XDG_CACHE_HOME:-$HOME/.cache}/atmos" --bind 127.0.0.1 --port "$PORT" > "$CACHE/server.log" 2>&1 &
 SERVER_PID=$!
 sleep 2
 kill -0 $SERVER_PID 2>/dev/null || { echo "nvis-net.sh: atmos-server did not start:" >&2; cat "$CACHE/server.log" >&2; exit 1; }

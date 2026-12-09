@@ -113,7 +113,7 @@ can register (see `docs/api.md`, "Authentication"; put TLS in front before expos
 | `--allowed-host NAME` | none | with no login or token set, changes are accepted only for an IP address, `localhost` or these names (DNS rebinding; repeatable) |
 | `--max-per-address N` | 4 | live stations one client address may register (0 = no limit; the admin is exempt) |
 | `--restart-min-interval S` | 10 | least seconds between two band restarts or frequency changes |
-| `--station-loss DB` | 9.5 | taken off every received signal: real stations against the model's ideal ones, fitted to WSPR (`docs/propagation.md`, Validation); 0 = the bare model |
+| `--station-loss DB` | 15 | taken off every received signal: real stations against the model's ideal ones; the WSPR offset (+8 to +11 dB) raised by ear (`docs/propagation.md`, Validation); 0 = the bare model |
 | `--no-web` | web on | no page and no admin API; the station endpoints stay |
 | (environment) `ATMOS_CA_BUNDLE`, `SSL_CERT_FILE` | the bundle libcurl was built for | CA certificate bundle for the live SWPC/KC2G fetches (the AppImage sets `ATMOS_CA_BUNDLE` itself) |
 | `--web-port`, `--web-bind` | — | 0.x/1.x names, now the same as `--port` / `--bind` (with a warning) |
