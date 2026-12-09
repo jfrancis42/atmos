@@ -3,9 +3,9 @@
 #pragma once
 
 #define ATMOS_VERSION_MAJOR 0
-#define ATMOS_VERSION_MINOR 2
-#define ATMOS_VERSION_PATCH 2
-#define ATMOS_VERSION "0.2.2"
+#define ATMOS_VERSION_MINOR 3
+#define ATMOS_VERSION_PATCH 0
+#define ATMOS_VERSION "0.3.0"
 
 namespace hfsim {
 inline constexpr const char *kVersion = ATMOS_VERSION;

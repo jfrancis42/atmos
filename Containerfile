@@ -2,13 +2,20 @@
 # it over TCP (docs/server.md). Build from the repository root:
 #
 #   podman build -t atmos-server -f Containerfile .
-#   podman run -d -p 7373:7373 -v atmos-cache:/state atmos-server
+#   podman run -d -p 7373:7373 -p 8080:8080 -v atmos-cache:/state atmos-server
+#
+# Port 7373 is the stations' protocol; port 8080 is the web page and JSON API (live state, and changes
+# to the space weather, ionosphere overrides, sporadic E and the simulated clock). The page listens on
+# all interfaces. Without a token ANYONE WHO CAN REACH 8080 CAN CHANGE THE BAND: set one with
+# `-e ATMOS_WEB_TOKEN=...` (preferred: it stays out of the command line) or --web-token, and then every
+# change needs "Authorization: Bearer <token>" (the page asks for it once). It is plain HTTP, so the
+# token crosses the network in the clear; put a TLS proxy in front before exposing it publicly.
 #
 # By default it models the band as it is right now on 14300 kHz (--now: the clock is the current UTC
 # and the space weather comes from NOAA SWPC, cached in /state). Give other options after the image
 # name to override them all, e.g. `... atmos-server --utc "2026-12-06 18:00" --sfi 120 --khz 7100`
-# (keep --bind 0.0.0.0 and --cache /state). The server has no authentication: publish its port only
-# where every client may use it.
+# (keep --bind 0.0.0.0 and --cache /state). The stations' protocol has no authentication: publish 7373
+# only where every client may use it.
 #
 # If the build context holds a file named sentry-agent (a host-monitoring agent some deployments add to
 # every image), it is installed in /usr/local/bin; without one nothing is added.
@@ -33,6 +40,6 @@ RUN useradd --system --uid 1541 --home-dir /state --shell /usr/sbin/nologin atmo
     && mkdir -p /state && chown 1541:1541 /state
 USER 1541
 WORKDIR /state
-EXPOSE 7373
+EXPOSE 7373 8080
 ENTRYPOINT ["/usr/local/bin/atmos-server"]
 CMD ["--now", "--khz", "14300", "--bind", "0.0.0.0", "--port", "7373", "--cache", "/state", "--threads", "3"]

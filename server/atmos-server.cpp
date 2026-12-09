@@ -48,14 +48,17 @@
 #include "atmos/proto.hpp"
 #include "hfsim/hfprop.hpp"
 #include "hfsim/hfstream.hpp"
+#include "hfsim/version.hpp"
+#include "http.hpp"
 #include "swpc.hpp"
 
 using atmos::Json;
 using namespace hfsim;
 using namespace hfsim::prop;
 namespace proto = atmos::proto;
+namespace http = atmos::http;
 
-static const char *kVersionString = "atmos-server 0.1 (flavor 2 stage 2)";
+static const char *kVersionString = "atmos-server " ATMOS_VERSION " (flavor 2 stage 2)";
 static std::atomic<bool> g_stop{false};
 
 // ---------------------------------------------------------------------------------------------------
@@ -121,7 +124,37 @@ struct Config {
 	double idle_timeout_s = 30;        // a client that sends nothing for this long is dropped
 	int bench = 0;                     // > 0: CPU benchmark with this many stations, then exit
 	double bench_s = 10;
+	bool web = true;                   // the web page + JSON API (web_* below)
+	std::string web_bind = "0.0.0.0";  // all interfaces, by request: the page is meant to be reached from the LAN
+	int web_port = 8080;
+	std::string web_token;             // non-empty: every POST needs "Authorization: Bearer <token>"
 };
+
+// What the web page can change while the server runs (the CLI sets the starting values). Space weather and
+// the ionosphere overrides go through Shared::set; the clock through Shared's clock request.
+struct Settings {
+	bool wx_swpc = false;                       // space weather from SWPC (else the manual values)
+	double sfi = 120, kp = 2, ssn = -1;         // manual values; ssn < 0 => derived from SFI
+	bool sfi_set = false, kp_set = false, ssn_set = false;   // given explicitly: wins over SWPC
+	double foF2 = 0, foE = 0, hmF2 = 0, foEs = 0, muf3000 = 0;   // ionosphere overrides, <= 0 => model
+	bool es_random = true;
+	uint64_t es_seed = 1;
+};
+
+// Ranges accepted for the values the CLI and the web API both set (0 = "model" for the overrides).
+struct Limit { const char *name; double lo, hi; const char *unit; };
+static const Limit kLimSfi{"sfi", 50, 400, "sfu"}, kLimKp{"kp", 0, 9, ""}, kLimSsn{"ssn", 0, 400, ""},
+    kLimFoF2{"foF2", 0.5, 30, "MHz"}, kLimFoE{"foE", 0.3, 10, "MHz"}, kLimHmF2{"hmF2", 100, 800, "km"},
+    kLimFoEs{"foEs", 0.5, 30, "MHz"}, kLimMuf{"muf3000", 1, 60, "MHz"}, kLimCompress{"compress", 1e-6, 1e5, "x"};
+static bool in_limit(const Limit &l, double v, std::string &err, bool zero_ok = false)
+{
+	if (zero_ok && v == 0) return true;
+	if (std::isfinite(v) && v >= l.lo && v <= l.hi) return true;
+	char b[160];
+	std::snprintf(b, sizeof b, "%s must be %g-%g%s%s%s", l.name, l.lo, l.hi, *l.unit ? " " : "", l.unit, zero_ok ? " (0 or null = model)" : "");
+	err = b;
+	return false;
+}
 
 static double fs() { return double(proto::kRate); }
 
@@ -160,6 +193,7 @@ struct Client {
 	// mixer thread only
 	bool joined = false;
 	bool keyed = false;
+	long last_keyed_tick = -1;
 	long hang = 0;
 	long underruns = 0, clipped = 0, blocks = 0;
 	bool flag_underrun = false;
@@ -215,14 +249,61 @@ static long now_ms() { return long(std::chrono::duration_cast<std::chrono::milli
 // ---------------------------------------------------------------------------------------------------
 // shared state between the I/O thread, the space-weather thread and the mixer
 // ---------------------------------------------------------------------------------------------------
+// What the mixer shows the web page: copied every 10 ticks (200 ms) when the web page is on. The web
+// thread never touches the mixer's own maps.
+struct SnapStation {
+	int id = 0;
+	std::string call, keying;
+	double lat = 0, lon = 0, tx_w = 0, noise_dbm = 0;
+	NoiseFloor::Env noise = NoiseFloor::Residential;
+	Antenna ant;
+	bool keyed = false;
+	double since_tx_s = -1;             // real seconds since it last transmitted, -1 = never
+};
+struct SnapPair {
+	int tx = 0, rx = 0, taps = 0;
+	double snr_db = -999, dist_km = 0;
+	std::string verdict, mode;
+	bool audible = false;
+};
+struct Snapshot {
+	long tick = 0;
+	double sim_t = 0, compress = 1, load = 0;
+	long late = 0;
+	std::vector<SnapStation> st;
+	std::vector<SnapPair> pairs;
+};
+
 struct Shared {
 	std::mutex reg_mu;
 	std::vector<ClientP> registry;      // registered stations (the mixer removes dead ones)
 	int next_id = 1;
-	std::mutex drv_mu;
+
+	// propagation drivers: derived from `set` and the last SWPC load by apply_settings_locked()
+	std::mutex drv_mu;                  // guards everything down to wx_cv
 	Drivers drv;
-	Json wx_json;                       // where each driver value came from
+	Json wx_json;                       // where each driver value came from (STATUS "wx")
+	std::string wx_kind[3];             // sfi, kp, ssn: "swpc" | "cache" | "manual" | "default" | "derived"
 	std::atomic<int> drv_version{0};
+	Settings set;
+	bool have_sw = false;               // `sw` holds a load (fresh or cached)
+	atmos::swpc::SpaceWeather sw;
+	double sw_wall = 0;                 // wall-clock UTC of that load
+	bool sw_fetching = false;
+	std::vector<std::string> sw_notes;  // what the last load logged (fetch failures, cache use)
+	bool refresh_req = false, refresh_force = false;
+	std::condition_variable wx_cv;
+
+	// clock change requests (web -> mixer): fields under clk_mu, then ++clk_req; the mixer applies them at its
+	// next tick and sets clk_done = the request it applied
+	std::mutex clk_mu;
+	bool clk_jump = false, clk_now = false, clk_set_compress = false;
+	double clk_to = 0, clk_compress = 1;
+	std::atomic<long> clk_req{0}, clk_done{0};
+
+	// mixer -> web
+	std::mutex snap_mu;
+	Snapshot snap;
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -570,11 +651,69 @@ struct Mixer {
 	// stats
 	double work_s = 0, work_max_s = 0; long work_n = 0, late = 0;
 	double load = 0;
+	// the simulated clock: sim_t = anchor_sim + compress * (tick - anchor_tick) * block / fs. The web page
+	// re-anchors it (jump, back to now, a new rate) through Shared's clock request.
+	long anchor_tick = 0;
+	double anchor_sim = 0, compress = 1;
+	long clk_seen = 0;
+	bool force_snap = false;
 
 	Mixer(const Config &c, Shared &s, int threads)
-	    : cfg(c), sh(s), model(c.khz, c.drv), pool(threads), n3k(std::pow(32768.0 * std::pow(10.0, c.noise_dbfs / 20.0), 2)) {}
+	    : cfg(c), sh(s), model(c.khz, c.drv), pool(threads), n3k(std::pow(32768.0 * std::pow(10.0, c.noise_dbfs / 20.0), 2)),
+	      anchor_sim(c.start_utc), compress(c.compress) {}
 
-	double sim_utc_at(long k) const { return cfg.start_utc + cfg.compress * double(k) * cfg.block / fs(); }
+	double sim_utc_at(long k) const { return anchor_sim + compress * double(k - anchor_tick) * cfg.block / fs(); }
+
+	void recompute_all()
+	{
+		for (auto &kv : pairs) kv.second.t_computed = -1e18;   // spread over the next ticks (32 pairs a tick)
+		for (auto &kv : st) kv.second->noise_built_t = -1e18;
+	}
+
+	void apply_clock()
+	{
+		const long req = sh.clk_req.load();
+		if (req == clk_seen) return;
+		clk_seen = req;
+		std::lock_guard<std::mutex> lk(sh.clk_mu);
+		const double cur = sim_utc_at(tick);
+		anchor_tick = tick;
+		anchor_sim = sh.clk_now ? wall_utc() : sh.clk_jump ? sh.clk_to : cur;
+		if (sh.clk_set_compress) compress = sh.clk_compress;
+		sh.clk_jump = sh.clk_now = sh.clk_set_compress = false;
+		recompute_all();
+		force_snap = true;
+		logf("clock: simulated UTC %s, x%g real time", utc_string(anchor_sim).c_str(), compress);
+	}
+
+	void publish_snapshot()
+	{
+		Snapshot s;
+		s.tick = tick; s.sim_t = sim_t; s.compress = compress; s.load = load; s.late = late;
+		const double tick_s = cfg.block / fs();
+		for (auto &kv : st) {
+			const Client &c = *kv.second;
+			SnapStation e;
+			e.id = c.id; e.call = c.call; e.keying = c.ptt_only ? "ptt" : "vox";
+			e.lat = c.st.lat; e.lon = c.st.lon; e.tx_w = c.st.tx_w; e.noise_dbm = c.nb.total_dbm;
+			e.noise = c.st.noise; e.ant = c.st.ant; e.keyed = c.keyed;
+			e.since_tx_s = c.last_keyed_tick < 0 ? -1.0 : double(tick - c.last_keyed_tick) * tick_s;
+			s.st.push_back(std::move(e));
+		}
+		for (auto &kv : pairs) {
+			const Pair &p = kv.second;
+			if (!p.computed) continue;
+			SnapPair e;
+			e.tx = p.tx; e.rx = p.rx; e.taps = int(p.ch.prop.paths.size());
+			e.snr_db = p.link.snr_db > -900 ? p.link.snr_db : -999.0; e.dist_km = p.link.dist_km;
+			e.verdict = p.link.verdict();
+			e.mode = p.link.best >= 0 ? p.link.modes[size_t(p.link.best)].label() : std::string("-");
+			e.audible = p.audible;
+			s.pairs.push_back(std::move(e));
+		}
+		std::lock_guard<std::mutex> lk(sh.snap_mu);
+		std::swap(sh.snap, s);   // the old snapshot is freed outside the lock
+	}
 
 	void update_drivers()
 	{
@@ -583,8 +722,7 @@ struct Mixer {
 		drv_version = v;
 		std::lock_guard<std::mutex> lk(sh.drv_mu);
 		model = Model(cfg.khz, sh.drv);
-		for (auto &kv : pairs) kv.second.t_computed = -1e18;   // recompute everything (spread over ticks)
-		for (auto &kv : st) kv.second->noise_built_t = -1e18;
+		recompute_all();
 		logf("propagation drivers: SFI %.0f, R12 %.0f, Kp %.1f%s", model.drv.sfi, model.drv.r12(), model.drv.kp, model.drv.es_random ? ", random sporadic-E on" : ", sporadic-E off");
 	}
 
@@ -667,7 +805,7 @@ struct Mixer {
 	Json status_for(const Client &me)
 	{
 		Json j = Json::object();
-		j.set("sim_utc", utc_string(sim_t)).set("sim_t", sim_t).set("centre_khz", cfg.khz).set("compression", cfg.compress);
+		j.set("sim_utc", utc_string(sim_t)).set("sim_t", sim_t).set("centre_khz", cfg.khz).set("compression", compress);
 		{
 			std::lock_guard<std::mutex> lk(sh.drv_mu);
 			Json w = sh.wx_json.is_obj() ? sh.wx_json : Json::object();
@@ -710,6 +848,7 @@ struct Mixer {
 	void step()
 	{
 		const int B = cfg.block;
+		apply_clock();
 		sim_t = sim_utc_at(tick);
 		update_drivers();
 
@@ -759,6 +898,7 @@ struct Mixer {
 			const bool loud = !c.ptt_only && peak > cfg.vox_threshold;
 			if (ptt || loud) c.hang = hang_samples; else if (c.hang > 0) c.hang -= B;
 			c.keyed = ptt || loud || c.hang > 0;
+			if (c.keyed) c.last_keyed_tick = tick;
 			const float sc = float(1.0 / cfg.tx_ref_rms);
 			for (int i = 0; i < B; i++) c.onair[size_t(i)] = c.keyed ? float(c.txblk[size_t(i)]) * sc : 0.f;
 			std::move(c.hist.begin() + B, c.hist.end(), c.hist.begin());
@@ -825,6 +965,10 @@ struct Mixer {
 			}
 			c.send(frame, size_t(proto::kRate) * 2 * 5);
 		}
+		if (cfg.web && (force_snap || tick % 10 == 0)) {
+			publish_snapshot();
+			if (force_snap) { force_snap = false; sh.clk_done = clk_seen; }
+		}
 		tick++;
 	}
 };
@@ -832,47 +976,394 @@ struct Mixer {
 // ---------------------------------------------------------------------------------------------------
 // space weather: manual values, or NOAA SWPC with cache and fallback
 // ---------------------------------------------------------------------------------------------------
-static void publish_wx(const Config &cfg, Shared &sh, const atmos::swpc::SpaceWeather *sw)
+// Derive the propagation drivers from the settings and the last SWPC load, record where each value came
+// from, and hand them to the mixer (drv_version). Caller holds sh.drv_mu.
+static void apply_settings_locked(Shared &sh)
 {
-	Drivers d = cfg.drv;
+	const Settings &s = sh.set;
+	const atmos::swpc::SpaceWeather *sw = s.wx_swpc && sh.have_sw ? &sh.sw : nullptr;
+	Drivers d;
+	d.foF2_mhz = s.foF2; d.foE_mhz = s.foE; d.hmF2_km = s.hmF2; d.foEs_mhz = s.foEs; d.muf3000_mhz = s.muf3000;
+	d.es_random = s.es_random; d.es_seed = s.es_seed;
 	Json w = Json::object();
-	auto pick = [&](const char *name, bool manual, const atmos::swpc::Value *v, double &dst) {
-		std::string src;
-		if (manual) src = "manual";
+	auto pick = [&](int k, const char *name, bool set, double manual, const atmos::swpc::Value *v, double &dst) {
+		std::string src, kind;
+		dst = manual;
+		if (!s.wx_swpc) { src = kind = set ? "manual" : "default"; }
+		else if (set) { src = kind = "manual"; }
 		else if (v && v->v >= 0) {
 			dst = v->v;
+			kind = v->source == "swpc" ? "swpc" : "cache";
 			src = v->source == "swpc" ? "swpc" : "swpc cache (" + std::to_string(long(v->age_s / 3600)) + " h old)";
 			if (!v->time_tag.empty()) src += ", " + v->time_tag;
-		} else src = sw ? "default (no SWPC data)" : "default";
+		} else { src = "default (no SWPC data)"; kind = "default"; }
 		w.set(std::string(name) + "_source", src);
+		sh.wx_kind[k] = kind;
 		return src;
 	};
-	const std::string s1 = pick("sfi", cfg.sfi_set, sw ? &sw->sfi : nullptr, d.sfi);
-	const std::string s2 = pick("kp", cfg.kp_set, sw ? &sw->kp : nullptr, d.kp);
+	const std::string s1 = pick(0, "sfi", s.sfi_set, s.sfi, sw ? &sw->sfi : nullptr, d.sfi);
+	const std::string s2 = pick(1, "kp", s.kp_set, s.kp, sw ? &sw->kp : nullptr, d.kp);
 	std::string s3;
-	if (cfg.ssn_set) s3 = "manual";
-	else if (sw && sw->ssn.v >= 0) { d.ssn = sw->ssn.v; s3 = sw->ssn.source == "swpc" ? "swpc" : "swpc cache"; s3 += ", " + sw->ssn.time_tag; }
-	else { d.ssn = -1; s3 = "derived from SFI (ITU-R P.371)"; }
+	if (s.ssn_set) { d.ssn = s.ssn; s3 = sh.wx_kind[2] = "manual"; }
+	else if (sw && sw->ssn.v >= 0) {
+		d.ssn = sw->ssn.v;
+		s3 = sw->ssn.source == "swpc" ? "swpc" : "swpc cache";
+		sh.wx_kind[2] = sw->ssn.source == "swpc" ? "swpc" : "cache";
+		s3 += ", " + sw->ssn.time_tag;
+	} else { d.ssn = -1; s3 = "derived from SFI (ITU-R P.371)"; sh.wx_kind[2] = "derived"; }
 	w.set("ssn_source", s3);
 	logf("space weather: SFI %.0f [%s], Kp %.2f [%s], R12 %.0f [%s]", d.sfi, s1.c_str(), d.kp, s2.c_str(), d.r12(), s3.c_str());
-	std::lock_guard<std::mutex> lk(sh.drv_mu);
 	sh.drv = d;
 	sh.wx_json = w;
 	sh.drv_version++;
 }
 
+// One SWPC load (network allowed, or the cache only), recorded in sh. Called without sh.drv_mu held.
+static void load_swpc(const Config &cfg, Shared &sh, bool network, bool force)
+{
+	std::vector<std::string> notes;
+	auto log = [&notes](const std::string &m) { logf("%s", m.c_str()); notes.push_back(m); };
+	const auto sw = atmos::swpc::load(cfg.cache_dir, network, log, force);
+	std::lock_guard<std::mutex> lk(sh.drv_mu);
+	sh.sw = sw;
+	sh.have_sw = sw.sfi.v >= 0 || sw.kp.v >= 0 || sw.ssn.v >= 0;
+	sh.sw_wall = wall_utc();
+	sh.sw_notes = notes;
+	apply_settings_locked(sh);
+}
+
+// The space-weather thread: refreshes SWPC every 15 minutes while the source is SWPC, and at once when the
+// web page asks (POST /api/swpc/refresh, or switching the source to SWPC). The fetch never runs on the
+// mixer or the web thread.
 static void wx_thread(const Config &cfg, Shared &sh)
 {
-	auto log = [](const std::string &s) { logf("%s", s.c_str()); };
 	auto next = std::chrono::steady_clock::now() + std::chrono::minutes(15);
+	std::unique_lock<std::mutex> lk(sh.drv_mu);
 	while (!g_stop) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(500));
-		if (std::chrono::steady_clock::now() < next) continue;
+		sh.wx_cv.wait_for(lk, std::chrono::milliseconds(500));
+		if (g_stop) break;
+		const bool due = sh.refresh_req || (sh.set.wx_swpc && std::chrono::steady_clock::now() >= next);
+		if (!due) continue;
+		const bool force = sh.refresh_force;
+		sh.refresh_req = sh.refresh_force = false;
+		sh.sw_fetching = true;
+		lk.unlock();
+		load_swpc(cfg, sh, true, force);
+		lk.lock();
+		sh.sw_fetching = false;
 		next = std::chrono::steady_clock::now() + std::chrono::minutes(15);
-		const auto sw = atmos::swpc::load(cfg.cache_dir, true, log);
-		publish_wx(cfg, sh, &sw);
 	}
 }
+
+// ---------------------------------------------------------------------------------------------------
+// the web page and its JSON API (docs/server.md "Web page and JSON API"). Runs on its own thread
+// (http::serve); it reads the mixer's snapshot and the shared settings under short locks and never waits
+// on the mixer, except up to 300 ms for a clock change to be applied so the reply can show it.
+// ---------------------------------------------------------------------------------------------------
+static const char kWebPage[] =
+#include "web_ui.inc"
+    ;
+
+static const char *antenna_name(AntennaType t)
+{
+	switch (t) {
+		case AntennaType::Isotropic: return "isotropic";
+		case AntennaType::Dipole: return "dipole";
+		case AntennaType::Vertical: return "vertical";
+		case AntennaType::Yagi: return "yagi";
+		case AntennaType::Loop: return "loop";
+	}
+	return "?";
+}
+
+struct Web {
+	const Config &cfg;
+	Shared &sh;
+	double started_wall;
+	std::chrono::steady_clock::time_point last_forced{};
+
+	static Json opt(double v) { return v > 0 ? Json(v) : Json(); }
+
+	Json state()
+	{
+		Snapshot snap;
+		{ std::lock_guard<std::mutex> lk(sh.snap_mu); snap = sh.snap; }
+		Settings set; Drivers drv; Json wxj; std::string kind[3]; bool have_sw, fetching; atmos::swpc::SpaceWeather sw; double sw_wall;
+		std::vector<std::string> notes;
+		{
+			std::lock_guard<std::mutex> lk(sh.drv_mu);
+			set = sh.set; drv = sh.drv; wxj = sh.wx_json; for (int k = 0; k < 3; k++) kind[k] = sh.wx_kind[k];
+			have_sw = sh.have_sw; fetching = sh.sw_fetching; sw = sh.sw; sw_wall = sh.sw_wall; notes = sh.sw_notes;
+		}
+		const double wall = wall_utc();
+		Json j = Json::object();
+		j.set("version", ATMOS_VERSION).set("server", kVersionString).set("auth_required", !cfg.web_token.empty());
+		j.set("centre_khz", cfg.khz).set("centre_khz_live", false).set("segment_lo_khz", cfg.khz - 1.5).set("segment_hi_khz", cfg.khz + 1.5);
+
+		Json clk = Json::object();
+		clk.set("sim_utc", utc_string(snap.sim_t)).set("sim_t", snap.sim_t).set("compress", snap.compress)
+		   .set("wall_utc", utc_string(wall)).set("wall_t", wall).set("offset_s", snap.sim_t - wall)
+		   .set("live", snap.compress == 1 && std::fabs(snap.sim_t - wall) < 5);
+		j.set("clock", clk);
+
+		Json wx = Json::object();
+		auto val = [](double v, const std::string &k, const std::string &text, bool is_set, double manual) {
+			Json e = Json::object();
+			e.set("value", v).set("source", k).set("text", text).set("manual", is_set ? Json(manual) : Json());
+			return e;
+		};
+		wx.set("source", set.wx_swpc ? "swpc" : "manual");
+		wx.set("sfi", val(drv.sfi, kind[0], wxj["sfi_source"].string_or(""), set.sfi_set, set.sfi));
+		wx.set("kp", val(drv.kp, kind[1], wxj["kp_source"].string_or(""), set.kp_set, set.kp));
+		wx.set("r12", val(drv.r12(), kind[2], wxj["ssn_source"].string_or(""), set.ssn_set, set.ssn));
+		Json sj = Json::object();
+#ifdef ATMOS_NO_CURL
+		sj.set("network", false);
+#else
+		sj.set("network", true);
+#endif
+		sj.set("available", have_sw).set("fetching", fetching).set("loaded_utc", have_sw ? Json(utc_string(sw_wall)) : Json());
+		auto swv = [&](const atmos::swpc::Value &v) {
+			Json e = Json::object();
+			e.set("value", v.v >= 0 ? Json(v.v) : Json()).set("source", v.source.empty() ? "none" : v.source)
+			 .set("age_s", v.v >= 0 ? Json(v.age_s + (wall - sw_wall)) : Json()).set("time_tag", v.time_tag);
+			return e;
+		};
+		sj.set("sfi", swv(sw.sfi)).set("kp", swv(sw.kp)).set("ssn", swv(sw.ssn));
+		Json nj = Json::array();
+		for (auto &n : notes) nj.push(n);
+		sj.set("notes", nj);
+		wx.set("swpc", sj);
+		j.set("wx", wx);
+
+		// the ionosphere at a reference point: the middle of the connected stations, or 40N 95W with none
+		ParametricIono pi(drv);
+		double rlat = 40, rlon = -95;
+		std::string what = "default point (no stations)";
+		if (!snap.st.empty()) {
+			rlat = rlon = 0;
+			for (auto &e : snap.st) { rlat += e.lat; rlon += e.lon; }
+			rlat /= double(snap.st.size()); rlon /= double(snap.st.size());
+			what = snap.st.size() == 1 ? "at " + snap.st[0].call : "midpoint of " + std::to_string(snap.st.size()) + " stations";
+		}
+		const IonoPoint ip = pi.at(rlat, rlon, snap.sim_t);
+		Json io = Json::object();
+		io.set("ref", Json::object().set("lat", rlat).set("lon", rlon).set("what", what));
+		auto iv = [](double v, double ov) { return Json::object().set("value", v).set("override", ov > 0 ? Json(ov) : Json()); };
+		io.set("foF2", iv(ip.foF2, set.foF2)).set("foE", iv(ip.foE, set.foE)).set("hmF2", iv(ip.hmF2, set.hmF2))
+		  .set("foEs", iv(ip.foEs, set.foEs)).set("muf3000", iv(ip.foF2 * ip.m3000, set.muf3000)).set("m3000", ip.m3000);
+		j.set("iono", io);
+		j.set("sporadic_e", Json::object().set("random", set.es_random).set("seed", double(set.es_seed)).set("fixed_foEs", opt(set.foEs)));
+
+		Json sa = Json::array();
+		for (auto &e : snap.st) {
+			const IonoPoint p = pi.at(e.lat, e.lon, snap.sim_t);
+			Json a = Json::object();
+			a.set("type", antenna_name(e.ant.type)).set("height_m", e.ant.height_m);
+			if (e.ant.type == AntennaType::Yagi) a.set("gain_dbi", e.ant.gain_dbi).set("azimuth_deg", e.ant.azimuth_deg);
+			Json o = Json::object();
+			o.set("id", e.id).set("call", e.call).set("lat", e.lat).set("lon", e.lon).set("noise", noise_name(e.noise)).set("antenna", a)
+			 .set("tx_w", e.tx_w).set("keying", e.keying).set("keyed", e.keyed).set("last_tx_s", e.since_tx_s >= 0 ? Json(e.since_tx_s) : Json())
+			 .set("noise_dbm_3k", e.noise_dbm).set("foF2", p.foF2).set("muf3000", p.foF2 * p.m3000);
+			sa.push(o);
+		}
+		j.set("stations", sa);
+		Json pa = Json::array();
+		for (auto &p : snap.pairs)
+			pa.push(Json::object().set("from", p.tx).set("to", p.rx).set("snr_db", p.snr_db).set("verdict", p.verdict).set("mode", p.mode)
+			            .set("audible", p.audible).set("dist_km", p.dist_km).set("taps", p.taps));
+		j.set("paths", pa);
+		j.set("stats", Json::object().set("stations", int(snap.st.size())).set("max_stations", cfg.max_stations).set("load", snap.load)
+		                   .set("late_ticks", snap.late).set("uptime_s", wall - started_wall).set("tick", snap.tick));
+		return j;
+	}
+
+	static http::Response json(int status, const Json &j) { http::Response r; r.status = status; r.body = j.dump(); return r; }
+	static http::Response error(int status, const std::string &m) { return json(status, Json::object().set("error", m)); }
+
+	bool authorized(const http::Request &rq) const
+	{
+		if (cfg.web_token.empty()) return true;
+		const std::string want = "Bearer " + cfg.web_token, &got = rq.header("authorization");
+		unsigned char diff = got.size() == want.size() ? 0 : 1;   // constant time over the expected length
+		for (size_t i = 0; i < want.size(); i++) diff |= static_cast<unsigned char>(want[i] ^ (i < got.size() ? got[i] : 0));
+		return diff == 0;
+	}
+
+	http::Response post_settings(const http::Request &rq)
+	{
+		Json j;
+		try { j = Json::parse(rq.body); } catch (const std::exception &e) { return error(400, std::string("body is not JSON: ") + e.what()); }
+		if (!j.is_obj()) return error(400, "body must be a JSON object of settings");
+		struct Opt { bool has = false, clear = false; double v = 0; };
+		Opt sfi, kp, ssn, foF2, foE, hmF2, foEs, muf;
+		bool has_src = false, src_swpc = false, has_es = false, es = false, has_seed = false, has_utc = false, utc_now = false, has_comp = false;
+		uint64_t seed = 0;
+		double utc_t = 0, comp = 1;
+		std::string e;
+		for (auto &kv : j.obj) {
+			const std::string &k = kv.first;
+			const Json &v = kv.second;
+			auto num = [&](Opt &o, const Limit &l, bool is_override) {
+				if (v.is_null()) { o.has = o.clear = true; return true; }
+				if (!v.is_num()) { e = k + " must be a number or null"; return false; }
+				if (!in_limit(l, v.num, e, is_override)) return false;
+				o.has = true; o.clear = is_override && v.num == 0; o.v = v.num;
+				return true;
+			};
+			bool ok = true;
+			if (k == "wx_source") {
+				const std::string m = v.string_or("");
+				if (m != "swpc" && m != "manual") { e = "wx_source must be \"swpc\" or \"manual\""; ok = false; }
+				has_src = true; src_swpc = m == "swpc";
+			}
+			else if (k == "sfi") ok = num(sfi, kLimSfi, false);
+			else if (k == "kp") ok = num(kp, kLimKp, false);
+			else if (k == "ssn" || k == "r12") ok = num(ssn, kLimSsn, false);
+			else if (k == "foF2") ok = num(foF2, kLimFoF2, true);
+			else if (k == "foE") ok = num(foE, kLimFoE, true);
+			else if (k == "hmF2") ok = num(hmF2, kLimHmF2, true);
+			else if (k == "foEs") ok = num(foEs, kLimFoEs, true);
+			else if (k == "muf3000") ok = num(muf, kLimMuf, true);
+			else if (k == "sporadic_e") {
+				if (v.type != Json::Bool) { e = "sporadic_e must be true or false"; ok = false; }
+				has_es = true; es = v.b;
+			}
+			else if (k == "es_seed") {
+				if (!v.is_num() || v.num < 0 || v.num > 9007199254740991.0 || v.num != std::floor(v.num)) { e = "es_seed must be a non-negative integer"; ok = false; }
+				else { has_seed = true; seed = uint64_t(v.num); }
+			}
+			else if (k == "utc") {
+				const std::string t = v.string_or("");
+				if (t == "now") { has_utc = utc_now = true; }
+				else if (!parse_utc(t, utc_t) || utc_t < utc_seconds(1950, 1, 1) || utc_t >= utc_seconds(2100, 1, 1)) {
+					e = "utc must be \"now\" or \"YYYY-MM-DD HH:MM\" (UTC, 1950-2099)"; ok = false;
+				} else has_utc = true;
+			}
+			else if (k == "compress") {
+				if (!v.is_num()) { e = "compress must be a number"; ok = false; }
+				else if (!(v.num > 0) || !in_limit(kLimCompress, v.num, e)) { if (e.empty()) e = "compress must be > 0"; ok = false; }
+				else { has_comp = true; comp = v.num; }
+			}
+			else if (k == "centre_khz" || k == "khz")
+				return error(409, "the centre frequency cannot be changed while the server runs: stations read it once, when they "
+				                  "connect (WELCOME), and would keep showing the old one. Restart the server with --khz.");
+			else return error(400, "unknown setting '" + k + "'");
+			if (!ok) return error(400, e);
+		}
+		std::string shown = rq.body.substr(0, 300);
+		for (char &c : shown) if (c == '\n' || c == '\r') c = ' ';
+		logf("web: settings from %s: %s", rq.peer.c_str(), shown.c_str());
+
+		const bool wx_change = has_src || sfi.has || kp.has || ssn.has || foF2.has || foE.has || hmF2.has || foEs.has || muf.has || has_es || has_seed;
+		if (wx_change) {
+			std::lock_guard<std::mutex> lk(sh.drv_mu);
+			Settings &s = sh.set;
+			if (has_src && src_swpc != s.wx_swpc) {
+				if (!src_swpc) {
+					// to manual: start from the values in use, so the band does not jump unless told to
+					s.sfi = sh.drv.sfi; s.kp = sh.drv.kp; s.sfi_set = s.kp_set = true;
+					s.ssn_set = sh.drv.ssn >= 0; s.ssn = sh.drv.ssn;
+				} else {
+					// to SWPC: the fetched values take over (values given in this same request still win)
+					s.sfi_set = s.kp_set = s.ssn_set = false;
+					sh.refresh_req = true;    // fetch whatever is due (not forced)
+				}
+				s.wx_swpc = src_swpc;
+			}
+			auto setv = [](const Opt &o, double &dst, bool &flag, double dflt) {
+				if (!o.has) return;
+				if (o.clear) { dst = dflt; flag = false; } else { dst = o.v; flag = true; }
+			};
+			setv(sfi, s.sfi, s.sfi_set, 120); setv(kp, s.kp, s.kp_set, 2); setv(ssn, s.ssn, s.ssn_set, -1);
+			auto seto = [](const Opt &o, double &dst) { if (o.has) dst = o.clear ? 0 : o.v; };
+			seto(foF2, s.foF2); seto(foE, s.foE); seto(hmF2, s.hmF2); seto(foEs, s.foEs); seto(muf, s.muf3000);
+			if (has_es) s.es_random = es;
+			if (has_seed) s.es_seed = seed;
+			apply_settings_locked(sh);
+		}
+		sh.wx_cv.notify_all();
+		if (has_utc || has_comp) {
+			long req;
+			{
+				std::lock_guard<std::mutex> lk(sh.clk_mu);
+				if (has_utc) { sh.clk_now = utc_now; sh.clk_jump = !utc_now; sh.clk_to = utc_t; }
+				if (has_comp) { sh.clk_set_compress = true; sh.clk_compress = comp; }
+				req = ++sh.clk_req;
+			}
+			const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+			while (sh.clk_done.load() < req && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		return json(200, state());
+	}
+
+	http::Response post_refresh(const http::Request &rq)
+	{
+		// forced fetches at most once a minute: the page may be public, and NOAA's servers are not ours to hammer.
+		// Inside the minute the refresh still runs, but each file is fetched only when its normal interval is due.
+		const auto now = std::chrono::steady_clock::now();
+		const bool force = now - last_forced >= std::chrono::seconds(60);
+		if (force) last_forced = now;
+		logf("web: SWPC refresh from %s%s", rq.peer.c_str(), force ? "" : " (within a minute of the last: cache intervals apply)");
+		{
+			std::lock_guard<std::mutex> lk(sh.drv_mu);
+			Settings &s = sh.set;
+			s.wx_swpc = true;
+			s.sfi_set = s.kp_set = s.ssn_set = false;
+			sh.refresh_req = true;
+			sh.refresh_force = sh.refresh_force || force;
+			sh.sw_fetching = true;
+			apply_settings_locked(sh);   // the last load (if any) applies at once; the fetch result follows
+		}
+		sh.wx_cv.notify_all();
+		Json st = state();
+		st.set("forced", force);
+		return json(202, st);
+	}
+
+	http::Response handle(const http::Request &rq)
+	{
+		const bool get = rq.method == "GET" || rq.method == "HEAD";
+		auto only = [&](const char *allow) {
+			http::Response r = error(405, std::string("method not allowed here; use ") + allow);
+			r.headers.push_back({"Allow", allow});
+			return r;
+		};
+		if (rq.path == "/" || rq.path == "/index.html") {
+			if (!get) return only("GET, HEAD");
+			http::Response r;
+			r.content_type = "text/html; charset=utf-8";
+			r.body = kWebPage;
+			r.headers = {{"Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+			                                         "connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
+			             {"Referrer-Policy", "no-referrer"}, {"X-Frame-Options", "DENY"}};
+			return r;
+		}
+		if (rq.path == "/healthz") {
+			if (!get) return only("GET, HEAD");
+			http::Response r; r.content_type = "text/plain; charset=utf-8"; r.body = "ok\n";
+			return r;
+		}
+		if (rq.path == "/api/state") {
+			if (!get) return only("GET, HEAD");
+			return json(200, state());
+		}
+		if (rq.path == "/api/settings" || rq.path == "/api/swpc/refresh") {
+			if (rq.method != "POST") return only("POST");
+			if (!authorized(rq)) {
+				http::Response r = error(401, "changes need the server's token: send Authorization: Bearer <token>");
+				r.headers.push_back({"WWW-Authenticate", "Bearer realm=\"atmos\""});
+				logf("web: refused a change from %s (no or wrong token)", rq.peer.c_str());
+				return r;
+			}
+			// JSON only: a cross-site form cannot send this type without a CORS preflight, which is never answered
+			if (http::lower(rq.header("content-type")).compare(0, 16, "application/json") != 0)
+				return error(415, "send the request with Content-Type: application/json");
+			return rq.path == "/api/settings" ? post_settings(rq) : post_refresh(rq);
+		}
+		return error(404, "not found: " + rq.path.substr(0, 200));
+	}
+};
 
 // ---------------------------------------------------------------------------------------------------
 // CPU benchmark: N stations, all transmitting noise, every ordered pair computed, nobody muted
@@ -993,7 +1484,17 @@ static void usage()
 	    "  --no-fading           levels only: no multipath, no Doppler (for calibration)\n"
 	    "  --no-interference     no site interference for anybody\n"
 	    "  --status-every S      seconds between unsolicited STATUS messages (default 5)\n"
-	    "  --bench N [--bench-seconds S]   CPU benchmark with N stations, all keyed; prints and exits\n");
+	    "  --idle-timeout S      drop a station that sends nothing for this long (default 30)\n"
+	    "  --bench N [--bench-seconds S]   CPU benchmark with N stations, all keyed; prints and exits\n"
+	    "\n"
+	    "  Web page and JSON API (docs/server.md): live state, and changes to the space weather, the ionosphere\n"
+	    "  overrides, sporadic E and the simulated clock while the server runs.\n"
+	    "  --web-port N          HTTP port (default 8080; 0 = any free port, printed on stdout as `web ADDR PORT`)\n"
+	    "  --web-bind ADDR       HTTP listen address (default 0.0.0.0: ALL interfaces)\n"
+	    "  --web-token SECRET    every change (POST) needs \"Authorization: Bearer SECRET\"; reads stay open.\n"
+	    "                        Also taken from $ATMOS_WEB_TOKEN. WITHOUT A TOKEN, ANYONE WHO CAN REACH THE PORT\n"
+	    "                        CAN CHANGE THE BAND. Plain HTTP: the token crosses the network in the clear.\n"
+	    "  --no-web              no web page\n");
 }
 
 int main(int argc, char **argv)
@@ -1043,6 +1544,10 @@ int main(int argc, char **argv)
 		else if (a == "--idle-timeout") cfg.idle_timeout_s = std::atof(need(i));
 		else if (a == "--bench") cfg.bench = std::atoi(need(i));
 		else if (a == "--bench-seconds") cfg.bench_s = std::atof(need(i));
+		else if (a == "--web-port") cfg.web_port = std::atoi(need(i));
+		else if (a == "--web-bind") cfg.web_bind = need(i);
+		else if (a == "--web-token") cfg.web_token = need(i);
+		else if (a == "--no-web") cfg.web = false;
 		else if (a == "-h" || a == "--help") { usage(); return 0; }
 		else if (a == "--version") { std::printf("%s\n", kVersionString); return 0; }
 		else { std::fprintf(stderr, "atmos-server: unknown option %s (--help)\n", a.c_str()); return 2; }
@@ -1055,6 +1560,17 @@ int main(int argc, char **argv)
 	if (cfg.max_stations < 2) { std::fprintf(stderr, "--max-stations must be >= 2\n"); return 2; }
 	if (!(cfg.compress > 0)) { std::fprintf(stderr, "--compress must be > 0\n"); return 2; }
 	if (cfg.lookahead < 0 || cfg.lookahead > 1024) { std::fprintf(stderr, "--lookahead must be 0-1024\n"); return 2; }
+	{
+		std::string e;
+		const bool ok = (!cfg.sfi_set || in_limit(kLimSfi, cfg.drv.sfi, e)) && (!cfg.kp_set || in_limit(kLimKp, cfg.drv.kp, e)) &&
+		                (!cfg.ssn_set || in_limit(kLimSsn, cfg.drv.ssn, e)) && in_limit(kLimFoF2, cfg.drv.foF2_mhz, e, true) &&
+		                in_limit(kLimFoE, cfg.drv.foE_mhz, e, true) && in_limit(kLimHmF2, cfg.drv.hmF2_km, e, true) &&
+		                in_limit(kLimFoEs, cfg.drv.foEs_mhz, e, true) && in_limit(kLimMuf, cfg.drv.muf3000_mhz, e, true) &&
+		                in_limit(kLimCompress, cfg.compress, e);
+		if (!ok) { std::fprintf(stderr, "atmos-server: --%s\n", e.c_str()); return 2; }
+	}
+	if (cfg.web_port < 0 || cfg.web_port > 65535) { std::fprintf(stderr, "--web-port must be 0-65535\n"); return 2; }
+	if (cfg.web_token.empty()) { const char *t = std::getenv("ATMOS_WEB_TOKEN"); if (t) cfg.web_token = t; }
 	if (cfg.start_now) cfg.start_utc = wall_utc();
 	if (cfg.cache_dir.empty()) {
 		const char *x = std::getenv("XDG_CACHE_HOME"), *h = std::getenv("HOME");
@@ -1071,11 +1587,17 @@ int main(int argc, char **argv)
 	sigaction(SIGTERM, &sa, nullptr);
 
 	Shared sh;
-	if (cfg.wx_swpc) {
-		auto log = [](const std::string &s) { logf("%s", s.c_str()); };
-		const auto sw = atmos::swpc::load(cfg.cache_dir, true, log);
-		publish_wx(cfg, sh, &sw);
-	} else publish_wx(cfg, sh, nullptr);
+	{
+		Settings &s = sh.set;
+		s.wx_swpc = cfg.wx_swpc;
+		s.sfi = cfg.drv.sfi; s.kp = cfg.drv.kp; s.ssn = cfg.drv.ssn;
+		s.sfi_set = cfg.sfi_set; s.kp_set = cfg.kp_set; s.ssn_set = cfg.ssn_set;
+		s.foF2 = cfg.drv.foF2_mhz; s.foE = cfg.drv.foE_mhz; s.hmF2 = cfg.drv.hmF2_km; s.foEs = cfg.drv.foEs_mhz; s.muf3000 = cfg.drv.muf3000_mhz;
+		s.es_random = cfg.drv.es_random; s.es_seed = cfg.drv.es_seed;
+	}
+	// SWPC: fetch at startup in swpc mode; otherwise read the cache only, so the web page can show the last
+	// fetched values next to the manual ones
+	load_swpc(cfg, sh, cfg.wx_swpc, false);
 
 	// listen
 	addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE | AI_NUMERICHOST;
@@ -1091,14 +1613,37 @@ int main(int argc, char **argv)
 	::getsockname(lfd, reinterpret_cast<sockaddr *>(&ss), &sl);
 	const int port = ss.ss_family == AF_INET ? ntohs(reinterpret_cast<sockaddr_in *>(&ss)->sin_port) : ntohs(reinterpret_cast<sockaddr_in6 *>(&ss)->sin6_port);
 	std::printf("listening %s %d\n", cfg.bind.c_str(), port);
+	int wfd = -1, wport = 0;
+	if (cfg.web) {
+		std::string err;
+		wfd = atmos::http::listen_tcp(cfg.web_bind, cfg.web_port, &wport, err);
+		if (wfd < 0) {
+			std::fprintf(stderr, "atmos-server: web page: cannot listen on %s:%d: %s (--web-port N, --web-bind ADDR, or --no-web)\n",
+			             cfg.web_bind.c_str(), cfg.web_port, err.c_str());
+			return 1;
+		}
+		std::printf("web %s %d\n", cfg.web_bind.c_str(), wport);
+	}
 	std::fflush(stdout);
 	logf("%s: %.1f kHz, simulated UTC %s (x%g), %d stations max, %d DSP threads, block %d, noise %.0f dBFS, fading %s, listening on %s:%d",
 	     kVersionString, cfg.khz, utc_string(cfg.start_utc).c_str(), cfg.compress, cfg.max_stations, cfg.threads + 1, cfg.block, cfg.noise_dbfs,
 	     cfg.fading ? "on" : "off", cfg.bind.c_str(), port);
 
+	if (cfg.web)
+		logf("web page on http://%s:%d/ (%s)", cfg.web_bind.c_str(), wport,
+		     cfg.web_token.empty() ? "NO TOKEN: anyone who can reach this port can change the band; --web-token sets one"
+		                           : "changes need the --web-token");
+
 	std::thread io([&] { io_thread(lfd, cfg, sh); });
-	std::thread wx;
-	if (cfg.wx_swpc) wx = std::thread([&] { wx_thread(cfg, sh); });
+	std::thread wx([&] { wx_thread(cfg, sh); });
+	Web web{cfg, sh, wall_utc()};
+	std::thread wt;
+	if (cfg.web) {
+		auto wlog = [](const std::string &m) { logf("%s", m.c_str()); };
+		wt = std::thread([&, wlog] {
+			atmos::http::serve(wfd, [&](const atmos::http::Request &rq) { return web.handle(rq); }, atmos::http::Options(), g_stop, wlog);
+		});
+	}
 
 	Mixer mx(cfg, sh, cfg.threads);
 	const auto period = std::chrono::nanoseconds(long(1e9 * cfg.block / fs()));
@@ -1125,7 +1670,10 @@ int main(int argc, char **argv)
 		for (auto &c : sh.registry) { std::vector<uint8_t> b; proto::frame(b, proto::BYE, nullptr, 0); c->send(b, 1u << 22); }
 	}
 	io.join();
-	if (wx.joinable()) wx.join();
+	sh.wx_cv.notify_all();
+	wx.join();
+	if (wt.joinable()) wt.join();
+	if (wfd >= 0) ::close(wfd);
 	::close(lfd);
 	return 0;
 }

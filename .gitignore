@@ -12,7 +12,9 @@ tests/smoke
 tests/hfgeo_test
 tests/hfprop_test
 tests/server_test
+tests/web_test
 server/atmos-server
+server/web_ui.inc
 examples/atmos-client
 examples/proptable
 examples/noisegen

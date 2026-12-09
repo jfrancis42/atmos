@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     atmos-server's web page. Self-contained (no external fonts, scripts or images) and embedded in the
+     binary at build time (server/Makefile turns it into web_ui.inc). It polls GET /api/state once a second
+     and sends changes to POST /api/settings and POST /api/swpc/refresh (docs/server.md). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>atmos — HF band simulator</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1520'/%3E%3Cpath d='M3 18c3 0 3-8 6.5-8S13 24 16 24s3.5-16 6.5-16S26 18 29 18' fill='none' stroke='%234cc9f0' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root {
+	--bg: #0a0e14; --bg2: #0d131b; --panel: #111823; --panel2: #161f2c; --line: #223044; --line2: #2c3d55;
+	--text: #e4ebf3; --muted: #8796a8; --dim: #5d6b7d;
+	--cyan: #4cc9f0; --green: #3ddc97; --amber: #f4b740; --red: #ff5d6c; --blue: #74a7ff; --violet: #b49cff;
+	--mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
+	--sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+	--r: 14px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 var(--sans); }
+body { background: radial-gradient(1200px 600px at 10% -10%, #10233a 0%, transparent 60%),
+                   radial-gradient(900px 500px at 110% 0%, #1d1838 0%, transparent 55%), var(--bg); min-height: 100vh; }
+.wrap { max-width: 1320px; margin: 0 auto; padding: 18px 20px 40px; }
+a { color: var(--cyan); }
+
+/* header */
+header { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 18px; }
+.brand { display: flex; align-items: center; gap: 12px; margin-right: auto; }
+.brand svg { width: 38px; height: 38px; }
+.brand h1 { margin: 0; font-size: 22px; letter-spacing: .5px; font-weight: 700; }
+.brand .sub { color: var(--muted); font-size: 13px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 12.5px;
+        border: 1px solid var(--line2); background: var(--panel); color: var(--muted); white-space: nowrap; }
+button.pill { cursor: pointer; font: inherit; font-size: 12.5px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+.dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.dot.bad { background: var(--red); box-shadow: 0 0 8px var(--red); }
+.pill.warn { color: var(--amber); border-color: #5a4518; background: #1d170a; }
+.pill.good { color: var(--green); border-color: #1b4d3a; background: #0b1c16; }
+
+/* hero */
+.hero { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; margin-bottom: 16px; }
+.readout { background: linear-gradient(180deg, #121c29, #0e151f); border: 1px solid var(--line); border-radius: var(--r);
+           padding: 18px 22px; position: relative; overflow: hidden; }
+.readout .label { color: var(--muted); font-size: 12px; letter-spacing: 1.4px; text-transform: uppercase; }
+.readout .big { font: 600 50px/1.1 var(--mono); letter-spacing: 1px; margin: 6px 0 4px; color: #f2f7ff;
+                text-shadow: 0 0 22px rgba(76, 201, 240, .25); white-space: nowrap; }
+.readout .big small { font-size: 22px; color: var(--muted); margin-left: 6px; letter-spacing: 0; }
+.readout .meta { color: var(--muted); font-size: 13px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.readout svg.spark { position: absolute; right: -10px; bottom: -6px; width: 260px; height: 90px; opacity: .22; }
+.lock { font-size: 12px; color: var(--dim); }
+
+/* grid of cards */
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 16px 18px 18px; min-width: 0; }
+.card.wide { grid-column: 1 / -1; }
+.card h2 { margin: 0 0 12px; font-size: 13px; letter-spacing: 1.3px; text-transform: uppercase; color: var(--muted); font-weight: 600;
+           display: flex; align-items: center; gap: 8px; }
+.card h2 .right { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 400; }
+.hint { color: var(--dim); font-size: 12.5px; margin-top: 8px; }
+
+/* stat tiles */
+.tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.tile { background: var(--panel2); border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; min-width: 0; }
+.tile .k { color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; gap: 6px; }
+.tile .v { font: 600 28px/1.2 var(--mono); margin: 2px 0 6px; }
+.tile .v small { font-size: 13px; color: var(--muted); font-weight: 400; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 11.5px; font-weight: 600; letter-spacing: .3px;
+         border: 1px solid transparent; white-space: nowrap; }
+.b-swpc { color: #7ef0c0; background: #0d2a20; border-color: #1c5a43; }
+.b-cache { color: #ffd27a; background: #2a2109; border-color: #5f4a14; }
+.b-manual { color: #a9c6ff; background: #0f1d36; border-color: #24447a; }
+.b-default, .b-derived, .b-model { color: #a9b4c2; background: #1a222d; border-color: #2c3a4c; }
+.b-override { color: #d4c4ff; background: #1f1636; border-color: #48357d; }
+.b-live { color: #7ef0c0; background: #0d2a20; border-color: #1c5a43; }
+.b-sim { color: #ffd27a; background: #2a2109; border-color: #5f4a14; }
+.b-tx { color: #fff; background: var(--red); box-shadow: 0 0 12px rgba(255, 93, 108, .7); animation: pulse 1s ease-in-out infinite; }
+.b-rx { color: var(--muted); background: #18212c; border-color: #2a3647; }
+@keyframes pulse { 50% { box-shadow: 0 0 3px rgba(255, 93, 108, .3); } }
+
+/* controls */
+.seg { display: inline-flex; background: var(--bg2); border: 1px solid var(--line2); border-radius: 10px; padding: 3px; gap: 3px; }
+.seg button { border: 0; background: transparent; color: var(--muted); padding: 6px 12px; border-radius: 7px; cursor: pointer; font: 600 13px var(--sans); }
+.seg button.on { background: #1f3550; color: #dff3ff; box-shadow: inset 0 0 0 1px #2f5378; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+.field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.field label { font-size: 11.5px; color: var(--muted); }
+input[type=text], input[type=number], input[type=datetime-local], input[type=password] {
+	background: var(--bg2); color: var(--text); border: 1px solid var(--line2); border-radius: 8px; padding: 7px 9px;
+	font: 14px var(--mono); width: 100%; min-width: 0; outline: none; color-scheme: dark; }
+input:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(76, 201, 240, .15); }
+input.dirty { border-color: var(--amber); }
+.btn { background: #1b2a3c; color: #dbe8f6; border: 1px solid #2c4664; border-radius: 8px; padding: 7px 13px; cursor: pointer;
+       font: 600 13px var(--sans); white-space: nowrap; transition: background .15s, border-color .15s; }
+.btn:hover { background: #22364d; border-color: #3a5c83; }
+.btn.primary { background: linear-gradient(180deg, #2a8fc0, #1f6f99); border-color: #3aa6d8; color: #fff; }
+.btn.primary:hover { background: linear-gradient(180deg, #33a0d4, #2580ae); }
+.btn.ghost { background: transparent; border-color: var(--line2); color: var(--muted); }
+.btn.small { padding: 4px 9px; font-size: 12px; }
+.btn:disabled { opacity: .55; cursor: default; }
+.spin { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(255,255,255,.35); border-top-color: #fff;
+        border-radius: 50%; animation: rot .8s linear infinite; vertical-align: -2px; margin-right: 6px; }
+@keyframes rot { to { transform: rotate(360deg); } }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { border: 1px solid var(--line2); background: var(--bg2); color: var(--muted); border-radius: 999px; padding: 3px 10px;
+        cursor: pointer; font: 600 12px var(--mono); }
+.chip.on { color: #dff3ff; border-color: #2f5378; background: #1f3550; }
+.three { display: grid; grid-template-columns: repeat(3, 1fr) auto; gap: 8px; align-items: end; }
+
+/* switch */
+.switch { position: relative; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; user-select: none; }
+.switch input { position: absolute; opacity: 0; pointer-events: none; }
+.switch .track { width: 42px; height: 24px; border-radius: 999px; background: #243246; border: 1px solid var(--line2); position: relative; transition: background .2s; }
+.switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #b8c4d3; transition: transform .2s, background .2s; }
+.switch input:checked + .track { background: #1d5a46; border-color: #2c8a69; }
+.switch input:checked + .track::after { transform: translateX(18px); background: #7ef0c0; }
+
+/* ionosphere rows */
+.iono { display: grid; grid-template-columns: 1fr; gap: 6px; }
+.irow { display: grid; grid-template-columns: 80px 1fr 76px auto auto; gap: 8px; align-items: center; padding: 6px 8px;
+        background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; }
+.irow .nm { font-weight: 600; font-size: 13.5px; }
+.irow .nm small { display: block; color: var(--dim); font-weight: 400; font-size: 11px; }
+.irow .val { font: 600 17px var(--mono); }
+.irow .val small { font-size: 12px; color: var(--muted); font-weight: 400; margin-left: 3px; }
+.irow input { padding: 5px 7px; font-size: 13px; }
+
+/* tables */
+.tablewrap { overflow-x: auto; margin: 0 -4px; padding: 0 4px; }
+table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13.5px; }
+th { text-align: left; color: var(--muted); font-weight: 600; font-size: 11.5px; letter-spacing: .8px; text-transform: uppercase;
+     padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 9px 10px; border-bottom: 1px solid #1a2433; white-space: nowrap; }
+td.num, th.num { text-align: right; font-family: var(--mono); }
+tr.keyed td { background: rgba(255, 93, 108, .08); }
+tr.keyed td:first-child { box-shadow: inset 3px 0 0 var(--red); }
+.call { font: 700 14.5px var(--mono); letter-spacing: .5px; }
+.sub2 { color: var(--dim); font-size: 12px; }
+.empty { color: var(--muted); text-align: center; padding: 26px 10px; border: 1px dashed var(--line2); border-radius: 12px; }
+.empty code { font-family: var(--mono); color: var(--cyan); }
+
+/* path matrix */
+table.matrix td, table.matrix th { text-align: center; padding: 6px; }
+table.matrix th.rowh { text-align: right; }
+.cell { display: block; min-width: 74px; padding: 6px 6px; border-radius: 8px; font: 600 13px var(--mono); }
+.cell small { display: block; font: 400 10.5px var(--sans); opacity: .8; margin-top: 1px; }
+.v-open { background: #0f3326; color: #8ff5c7; border: 1px solid #1f6a4d; }
+.v-marginal { background: #33280c; color: #ffd27a; border: 1px solid #6d5317; }
+.v-closed { background: #1a1f28; color: #6d7a8b; border: 1px solid #262f3d; }
+.v-self { color: var(--dim); }
+.cell.live { box-shadow: 0 0 0 2px var(--red), 0 0 14px rgba(255, 93, 108, .5); }
+.legend { display: flex; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-top: 10px; align-items: center; }
+.legend span.sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 5px; }
+
+footer { margin-top: 18px; color: var(--dim); font-size: 12.5px; display: flex; gap: 16px; flex-wrap: wrap; }
+footer b { color: var(--muted); font-weight: 600; }
+.notes { margin-top: 8px; font-size: 12px; color: var(--amber); }
+
+/* toast + modal */
+#toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: min(420px, calc(100vw - 32px)); }
+.toast { background: #142030; border: 1px solid var(--line2); border-left: 4px solid var(--cyan); padding: 10px 14px; border-radius: 10px;
+         box-shadow: 0 10px 30px rgba(0,0,0,.45); font-size: 13.5px; animation: in .2s ease-out; }
+.toast.ok { border-left-color: var(--green); } .toast.err { border-left-color: var(--red); }
+@keyframes in { from { transform: translateY(8px); opacity: 0; } }
+#modal { position: fixed; inset: 0; background: rgba(3, 6, 10, .7); display: none; align-items: center; justify-content: center; z-index: 60; padding: 16px; }
+#modal.on { display: flex; }
+#modal .box { background: var(--panel); border: 1px solid var(--line2); border-radius: 16px; padding: 22px; width: min(420px, 100%); box-shadow: 0 20px 60px rgba(0,0,0,.6); }
+#modal h3 { margin: 0 0 6px; }
+#modal p { color: var(--muted); font-size: 13.5px; margin: 0 0 14px; }
+
+@media (max-width: 1100px) { .grid { grid-template-columns: 1fr 1fr; } .card.clock { grid-column: 1 / -1; } }
+@media (max-width: 760px) {
+	.wrap { padding: 12px 12px 30px; }
+	.hero, .grid { grid-template-columns: 1fr; }
+	.readout .big { font-size: 38px; }
+	.tiles { gap: 8px; } .tile .v { font-size: 22px; }
+	.three { grid-template-columns: 1fr 1fr 1fr; } .three .btn { grid-column: 1 / -1; }
+	.irow { grid-template-columns: 74px 1fr 76px auto auto; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+	<div class="brand">
+		<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#0f1a28" stroke="#24405e"/><path d="M3 18c3 0 3-8 6.5-8S13 24 16 24s3.5-16 6.5-16S26 18 29 18" fill="none" stroke="#4cc9f0" stroke-width="2.4" stroke-linecap="round"/></svg>
+		<div><h1>atmos</h1><div class="sub">networked HF band simulator <span id="ver"></span></div></div>
+	</div>
+	<span class="pill" id="conn"><span class="dot" id="conndot"></span><span id="conntext">connecting…</span></span>
+	<button class="pill" id="authpill" title="Click to enter or forget the token">…</button>
+</header>
+
+<section class="hero">
+	<div class="readout">
+		<div class="label">Segment centre</div>
+		<div class="big" id="freq">—<small>kHz</small></div>
+		<div class="meta"><span id="seg">—</span><span class="lock" title="Stations read the centre frequency once, when they connect; restart the server with --khz to change it.">🔒 fixed while running</span></div>
+		<svg class="spark" viewBox="0 0 260 90" preserveAspectRatio="none"><path d="M0 60 C 20 60, 25 20, 45 20 S 70 80, 90 80 S 115 10, 135 10 S 160 70, 180 70 S 205 30, 225 30 S 250 55, 260 55" fill="none" stroke="#4cc9f0" stroke-width="2"/></svg>
+	</div>
+	<div class="readout">
+		<div class="label">Simulated UTC</div>
+		<div class="big" id="clock">—</div>
+		<div class="meta"><span id="date">—</span><span id="clockbadge"></span><span id="offset"></span></div>
+	</div>
+</section>
+
+<div class="grid">
+	<section class="card">
+		<h2>Space weather <span class="right" id="wxsrcbadge"></span></h2>
+		<div class="seg" id="wxseg"><button data-v="swpc">SWPC live</button><button data-v="manual">Manual</button></div>
+		<div class="tiles" style="margin-top:12px">
+			<div class="tile"><div class="k"><span>SFI</span><span id="sfi-b"></span></div><div class="v" id="sfi-v">—</div><div class="sub2" id="sfi-t"></div></div>
+			<div class="tile"><div class="k"><span>Kp</span><span id="kp-b"></span></div><div class="v" id="kp-v">—</div><div class="sub2" id="kp-t"></div></div>
+			<div class="tile"><div class="k"><span>R12</span><span id="r12-b"></span></div><div class="v" id="r12-v">—</div><div class="sub2" id="r12-t"></div></div>
+		</div>
+		<div class="three" style="margin-top:12px">
+			<div class="field"><label id="lab-sfi">SFI</label><input type="number" id="in-sfi" min="50" max="400" step="1" placeholder="—"></div>
+			<div class="field"><label id="lab-kp">Kp</label><input type="number" id="in-kp" min="0" max="9" step="0.33" placeholder="—"></div>
+			<div class="field"><label id="lab-ssn">R12</label><input type="number" id="in-ssn" min="0" max="400" step="1" placeholder="auto"></div>
+			<button class="btn" id="wxapply">Apply</button>
+		</div>
+		<div class="hint" id="wxhint"></div>
+		<div class="row">
+			<button class="btn primary" id="swpcbtn">Pull live values from SWPC</button>
+		</div>
+		<div class="hint" id="swpcinfo"></div>
+		<div class="notes" id="swpcnotes"></div>
+	</section>
+
+	<section class="card">
+		<h2>Ionosphere <span class="right sub2" id="ioref"></span></h2>
+		<div class="iono" id="iono"></div>
+		<div class="row" style="justify-content:space-between">
+			<label class="switch"><input type="checkbox" id="es"><span class="track"></span><span>Random sporadic E</span></label>
+			<div class="field" style="flex-direction:row; align-items:center; gap:6px">
+				<label for="in-seed" style="white-space:nowrap">seed</label>
+				<input type="number" id="in-seed" min="0" step="1" style="width:90px">
+				<button class="btn small" id="seedapply">Set</button>
+			</div>
+		</div>
+		<div class="hint">Overrides apply everywhere (one global value). Empty = the model. A fixed foEs replaces the random Es patches.</div>
+	</section>
+
+	<section class="card clock">
+		<h2>Clock</h2>
+		<div class="field"><label>Jump to (UTC)</label>
+			<div class="row" style="margin-top:0; flex-wrap:nowrap">
+				<input type="text" id="in-utc" placeholder="YYYY-MM-DD HH:MM" spellcheck="false" autocomplete="off" inputmode="numeric">
+				<button class="btn" id="utcapply">Jump</button>
+				<button class="btn primary" id="utcnow">Now</button>
+			</div>
+		</div>
+		<div class="field" style="margin-top:14px"><label>Clock rate (× real time; audio always runs in real time)</label>
+			<div class="row" style="margin-top:0; flex-wrap:nowrap">
+				<input type="number" id="in-comp" min="0.000001" max="100000" step="any">
+				<button class="btn" id="compapply">Set</button>
+			</div>
+			<div class="chips" style="margin-top:8px" id="chips"></div>
+		</div>
+		<div class="hint" id="clockhint"></div>
+	</section>
+
+	<section class="card wide">
+		<h2>Stations <span class="right sub2" id="stcount"></span></h2>
+		<div id="stations"></div>
+	</section>
+
+	<section class="card wide">
+		<h2>Paths <span class="right sub2">predicted SNR in 3 kHz, transmitter → receiver</span></h2>
+		<div id="paths"></div>
+	</section>
+</div>
+
+<footer id="foot"></footer>
+</div>
+
+<div id="toasts"></div>
+<div id="modal"><div class="box">
+	<h3>Token required</h3>
+	<p>This server only accepts changes with its token (<code>--web-token</code>). It is kept in this browser's local storage.</p>
+	<input type="password" id="tokin" placeholder="token" autocomplete="current-password">
+	<div class="row" style="justify-content:flex-end">
+		<button class="btn ghost" id="tokcancel">Cancel</button>
+		<button class="btn primary" id="tokok">Save</button>
+	</div>
+</div></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const TOKKEY = "atmos.webToken";
+let S = null;            // last /api/state
+let fetchedAt = 0;       // performance.now() when S arrived
+let online = false;
+
+function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function fmt(v, d) { return v === null || v === undefined || !isFinite(v) ? "—" : Number(v).toFixed(d); }
+function khz(v) { const [i, f] = Number(v).toFixed(1).split("."); return i.replace(/\B(?=(\d{3})+(?!\d))/g, " ") + "." + f; }
+function pad(n) { return String(n).padStart(2, "0"); }
+function utcHMS(t) { const d = new Date(t * 1000); return pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + ":" + pad(d.getUTCSeconds()); }
+function utcDate(t) { const d = new Date(t * 1000); return d.toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short", year: "numeric" }); }
+function localStr(t) { return new Date(t * 1000).toLocaleString() + " local"; }
+function ago(s) {
+	if (s === null || s === undefined) return "—";
+	s = Math.max(0, s);
+	if (s < 60) return Math.round(s) + " s";
+	if (s < 3600) return Math.round(s / 60) + " min";
+	if (s < 172800) return (s / 3600).toFixed(1) + " h";
+	return Math.round(s / 86400) + " d";
+}
+function span(s) {
+	const a = Math.abs(s), sign = s < 0 ? "−" : "+";
+	if (a < 60) return sign + Math.round(a) + " s";
+	if (a < 3600) return sign + Math.round(a / 60) + " min";
+	if (a < 172800) return sign + (a / 3600).toFixed(1) + " h";
+	return sign + Math.round(a / 86400) + " days";
+}
+function grid6(lat, lon) {
+	const L = lon + 180, A = lat + 90, U = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+	return U[Math.floor(L / 20)] + U[Math.floor(A / 10)] + Math.floor((L % 20) / 2) + Math.floor(A % 10) +
+	       U[Math.floor((L % 2) * 12)].toLowerCase() + U[Math.floor((A % 1) * 24)].toLowerCase();
+}
+const SRC = { swpc: ["SWPC live", "b-swpc"], cache: ["SWPC cache", "b-cache"], manual: ["manual", "b-manual"],
+              default: ["default", "b-default"], derived: ["from SFI", "b-derived"] };
+function badge(kind, title) { const s = SRC[kind] || [kind, "b-default"]; return `<span class="badge ${s[1]}" title="${esc(title || "")}">${s[0]}</span>`; }
+
+function toast(msg, kind) {
+	const t = document.createElement("div");
+	t.className = "toast " + (kind || "");
+	t.textContent = msg;
+	$("toasts").appendChild(t);
+	setTimeout(() => t.remove(), kind === "err" ? 7000 : 2600);
+}
+
+// inputs the user is editing are not overwritten by the poll
+function setInput(el, v) { if (document.activeElement !== el && !el.classList.contains("dirty")) el.value = v; }
+function markDirty(e) { if (e.target.matches("input[type=number], #in-utc")) e.target.classList.add("dirty"); }
+document.addEventListener("input", markDirty);
+function clean(...els) { els.forEach((e) => e.classList.remove("dirty")); }
+
+// ---- token modal
+function askToken() {
+	return new Promise((resolve) => {
+		$("modal").classList.add("on");
+		$("tokin").value = "";
+		setTimeout(() => $("tokin").focus(), 30);
+		const done = (v) => { $("modal").classList.remove("on"); $("tokok").onclick = $("tokcancel").onclick = $("tokin").onkeydown = null; resolve(v); };
+		$("tokok").onclick = () => done($("tokin").value.trim());
+		$("tokcancel").onclick = () => done(null);
+		$("tokin").onkeydown = (e) => { if (e.key === "Enter") done($("tokin").value.trim()); if (e.key === "Escape") done(null); };
+	});
+}
+
+async function post(path, body) {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const h = { "Content-Type": "application/json" };
+		const tok = localStorage.getItem(TOKKEY);
+		if (tok) h.Authorization = "Bearer " + tok;
+		let r;
+		try { r = await fetch(path, { method: "POST", headers: h, body: JSON.stringify(body || {}) }); }
+		catch (e) { toast("Server unreachable: " + e.message, "err"); return null; }
+		if (r.status === 401) {
+			if (tok) toast("The saved token was refused", "err");
+			const t = await askToken();
+			if (!t) return null;
+			localStorage.setItem(TOKKEY, t);
+			renderAuth();
+			continue;
+		}
+		let j = {};
+		try { j = await r.json(); } catch (e) {}
+		if (!r.ok) { toast(j.error || ("HTTP " + r.status), "err"); return null; }
+		if (j && j.version) { S = j; fetchedAt = performance.now(); render(); }
+		return j;
+	}
+	return null;
+}
+
+// ---- controls
+$("wxseg").addEventListener("click", async (e) => {
+	const v = e.target.dataset && e.target.dataset.v;
+	if (!v || !S || S.wx.source === v) return;
+	if (await post("/api/settings", { wx_source: v })) toast(v === "swpc" ? "Space weather from SWPC" : "Manual space weather (starting from the values in use)", "ok");
+});
+$("wxapply").addEventListener("click", async () => {
+	const body = {};
+	const num = (id, key) => { const el = $(id); if (!el.classList.contains("dirty")) return; body[key] = el.value.trim() === "" ? null : Number(el.value); };
+	num("in-sfi", "sfi"); num("in-kp", "kp"); num("in-ssn", "ssn");
+	if (!Object.keys(body).length) { toast("Nothing changed: edit a value first (empty = automatic)"); return; }
+	if (await post("/api/settings", body)) { clean($("in-sfi"), $("in-kp"), $("in-ssn")); toast("Space weather applied", "ok"); }
+});
+$("swpcbtn").addEventListener("click", async () => {
+	const j = await post("/api/swpc/refresh", {});
+	if (j) toast(j.forced ? "Fetching live values from NOAA SWPC…" : "Refreshing (a forced fetch ran under a minute ago; cache intervals apply)", "ok");
+});
+$("es").addEventListener("change", async (e) => {
+	if (!(await post("/api/settings", { sporadic_e: e.target.checked }))) e.target.checked = !e.target.checked;
+});
+$("seedapply").addEventListener("click", async () => {
+	const el = $("in-seed");
+	if (await post("/api/settings", { es_seed: Number(el.value) })) { clean(el); toast("Sporadic-E seed set", "ok"); }
+});
+$("utcapply").addEventListener("click", async () => {
+	const el = $("in-utc");
+	if (!el.value) { toast("Pick a date and time (UTC)", "err"); return; }
+	if (await post("/api/settings", { utc: el.value.trim() })) { clean(el); toast("Clock moved", "ok"); }
+});
+$("utcnow").addEventListener("click", async () => { if (await post("/api/settings", { utc: "now", compress: 1 })) { clean($("in-utc"), $("in-comp")); toast("Clock back to real time", "ok"); } });
+$("compapply").addEventListener("click", async () => {
+	const el = $("in-comp");
+	if (await post("/api/settings", { compress: Number(el.value) })) { clean(el); toast("Clock rate set", "ok"); }
+});
+const RATES = [1, 10, 60, 360, 3600];
+$("chips").innerHTML = RATES.map((r) => `<button class="chip" data-r="${r}">×${r}</button>`).join("");
+$("chips").addEventListener("click", async (e) => {
+	const r = e.target.dataset && e.target.dataset.r;
+	if (r && (await post("/api/settings", { compress: Number(r) }))) { clean($("in-comp")); toast("Clock rate ×" + r, "ok"); }
+});
+$("authpill").addEventListener("click", async () => {
+	if (localStorage.getItem(TOKKEY)) { if (confirm("Forget the saved token in this browser?")) localStorage.removeItem(TOKKEY); }
+	else { const t = await askToken(); if (t) localStorage.setItem(TOKKEY, t); }
+	renderAuth();
+});
+
+// ---- ionosphere rows (built once, values filled by render)
+const IONO = [
+	["foF2", "foF2", "F2 critical", "MHz", 2],
+	["foE", "foE", "E critical", "MHz", 2],
+	["hmF2", "hmF2", "F2 height", "km", 0],
+	["foEs", "foEs", "sporadic E", "MHz", 1],
+	["muf3000", "MUF(3000)", "3000 km MUF", "MHz", 1],
+];
+$("iono").innerHTML = IONO.map(([k, n, d, u]) => `
+	<div class="irow">
+		<div class="nm">${n}<small>${d}</small></div>
+		<div><span class="val" id="io-${k}">—</span> <span id="io-${k}-b"></span></div>
+		<input type="number" id="in-${k}" step="any" placeholder="${u}">
+		<button class="btn small" data-set="${k}">Set</button>
+		<button class="btn small ghost clr" data-clr="${k}" title="clear the override: back to the model" aria-label="clear ${n} override">✕</button>
+	</div>`).join("");
+$("iono").addEventListener("click", async (e) => {
+	const s = e.target.dataset.set, c = e.target.dataset.clr;
+	if (s) {
+		const el = $("in-" + s);
+		if (el.value.trim() === "") { toast("Enter a value, or use Model to clear the override"); return; }
+		if (await post("/api/settings", { [s]: Number(el.value) })) { clean(el); toast(s + " override set", "ok"); }
+	} else if (c) {
+		if (await post("/api/settings", { [c]: null })) { const el = $("in-" + c); el.value = ""; clean(el); toast(c + " back to the model", "ok"); }
+	}
+});
+
+// ---- render
+function renderAuth() {
+	const p = $("authpill");
+	if (!S) return;
+	const have = !!localStorage.getItem(TOKKEY);
+	if (S.auth_required) { p.className = "pill good"; p.innerHTML = "🔒 changes need a token" + (have ? " · saved" : ""); }
+	else { p.className = "pill warn"; p.innerHTML = "⚠ open: anyone on the network can change the band"; }
+}
+
+function render() {
+	if (!S) return;
+	$("ver").textContent = "· v" + S.version;
+	$("freq").innerHTML = khz(S.centre_khz) + "<small>kHz</small>";
+	$("seg").textContent = "3 kHz segment " + khz(S.segment_lo_khz) + " – " + khz(S.segment_hi_khz) + " kHz";
+	renderAuth();
+
+	// clock (the 4 Hz ticker below advances it between polls)
+	const c = S.clock;
+	$("clockbadge").innerHTML = c.live ? '<span class="badge b-live">LIVE · real time</span>'
+	                                   : `<span class="badge b-sim">SIMULATED · ×${+c.compress.toPrecision(6)}</span>`;
+	$("offset").textContent = c.live ? "" : span(c.offset_s) + " from real time";
+	setInput($("in-comp"), +c.compress.toPrecision(6));
+	const d = new Date(c.sim_t * 1000);
+	setInput($("in-utc"), d.toISOString().slice(0, 16).replace("T", " "));
+	document.querySelectorAll("#chips .chip").forEach((b) => b.classList.toggle("on", Number(b.dataset.r) === c.compress));
+	$("clockhint").textContent = `Real UTC ${c.wall_utc.slice(11, 19)}. The propagation follows the simulated clock; ` +
+		"a jump or a new rate recomputes every path at once.";
+
+	// space weather
+	const w = S.wx, manual = w.source === "manual";
+	document.querySelectorAll("#wxseg button").forEach((b) => b.classList.toggle("on", b.dataset.v === w.source));
+	$("wxsrcbadge").innerHTML = manual ? '<span class="badge b-manual">manual</span>' : '<span class="badge b-swpc">SWPC</span>';
+	const kpv = w.kp.value, kpc = kpv >= 5 ? "var(--red)" : kpv >= 4 ? "var(--amber)" : "var(--green)";
+	const kpw = kpv >= 5 ? "storm G" + Math.min(5, Math.floor(kpv) - 4) : kpv >= 4 ? "active" : "quiet";
+	$("sfi-v").innerHTML = fmt(w.sfi.value, 0) + " <small>sfu</small>";
+	$("kp-v").innerHTML = `<span style="color:${kpc}">${fmt(kpv, kpv % 1 ? 2 : 0)}</span> <small>${kpw}</small>`;
+	$("r12-v").textContent = fmt(w.r12.value, 0);
+	$("sfi-b").innerHTML = badge(w.sfi.source, w.sfi.text); $("sfi-t").textContent = w.sfi.text;
+	$("kp-b").innerHTML = badge(w.kp.source, w.kp.text); $("kp-t").textContent = w.kp.text;
+	$("r12-b").innerHTML = badge(w.r12.source, w.r12.text); $("r12-t").textContent = w.r12.text;
+	["sfi-t", "kp-t", "r12-t"].forEach((id) => { const e = $(id); e.title = e.textContent; if (e.textContent === "manual" || e.textContent === "default") e.textContent = ""; });
+	$("lab-sfi").textContent = manual ? "SFI" : "SFI override"; $("lab-kp").textContent = manual ? "Kp" : "Kp override";
+	$("lab-ssn").textContent = manual ? "R12" : "R12 override";
+	setInput($("in-sfi"), w.sfi.manual ?? (manual ? Math.round(w.sfi.value) : ""));
+	setInput($("in-kp"), w.kp.manual ?? (manual ? w.kp.value : ""));
+	setInput($("in-ssn"), w.r12.manual ?? "");
+	$("wxhint").textContent = manual ? "Manual values drive the model. R12 empty = derived from SFI (ITU-R P.371)."
+	                                 : "A value entered here wins over SWPC; empty it and Apply to follow SWPC again.";
+	const sw = w.swpc, b = $("swpcbtn");
+	b.disabled = sw.fetching;
+	b.innerHTML = sw.fetching ? '<span class="spin"></span>Fetching from SWPC…' : "Pull live values from SWPC";
+	if (sw.available) {
+		const part = (n, v, dd) => v.value === null ? `${n} —` : `${n} ${fmt(v.value, dd)} <span class="sub2">(${v.source === "swpc" ? "fetched" : "cache"}, ${ago(v.age_s)} old)</span>`;
+		$("swpcinfo").innerHTML = "Last SWPC data: " + [part("SFI", sw.sfi, 0), part("Kp", sw.kp, 2), part("SSN", sw.ssn, 0)].join(" · ") +
+			`<br><span title="${esc(localStr(Date.parse(sw.loaded_utc) / 1000))}">loaded ${esc(sw.loaded_utc.replace("T", " "))}</span>` +
+			(sw.network ? "" : " · built without libcurl: cache only");
+	} else $("swpcinfo").textContent = sw.network ? "No SWPC data yet." : "Built without libcurl: SWPC cannot be fetched.";
+	$("swpcnotes").textContent = (sw.notes || []).join(" · ");
+
+	// ionosphere
+	const io = S.iono;
+	$("ioref").textContent = io.ref.what + " · " + fmt(io.ref.lat, 1) + ", " + fmt(io.ref.lon, 1);
+	IONO.forEach(([k, n, dsc, u, dd]) => {
+		const e = io[k];
+		$("io-" + k).innerHTML = (k === "foEs" && !(e.value > 0)) ? '<span class="sub2">none here</span>' : fmt(e.value, dd) + `<small>${u}</small>`;
+		$("io-" + k + "-b").innerHTML = e.override !== null ? '<span class="badge b-override">override</span>' : '<span class="badge b-model">model</span>';
+		setInput($("in-" + k), e.override ?? "");
+	});
+	const es = $("es");
+	if (document.activeElement !== es) es.checked = S.sporadic_e.random;
+	setInput($("in-seed"), S.sporadic_e.seed);
+
+	renderStations();
+	renderPaths();
+
+	const st = S.stats;
+	$("foot").innerHTML = `<span><b>DSP load</b> ${fmt(st.load * 100, 1)} %</span><span><b>late ticks</b> ${st.late_ticks}</span>` +
+		`<span><b>stations</b> ${st.stations} / ${st.max_stations}</span><span><b>up</b> ${ago(st.uptime_s)}</span>` +
+		`<span>${esc(S.server)}</span><span>API: <a href="/api/state">/api/state</a></span>`;
+}
+
+function renderStations() {
+	const list = S.stations;
+	$("stcount").textContent = list.length ? `${list.length} on the air · ${list.filter((s) => s.keyed).length} transmitting` : "";
+	if (!list.length) {
+		$("stations").innerHTML = '<div class="empty">No stations connected. Join with <code>atmos-client --server ' +
+			esc(location.hostname || "host") + ':7373 --call N0CALL --lat … --lon …</code> or atmos-radio.</div>';
+		return;
+	}
+	const rows = list.map((s) => {
+		const a = s.antenna, ant = a.type + (a.type !== "isotropic" ? ` ${fmt(a.height_m, 0)} m` : "") + (a.gain_dbi !== undefined ? ` · ${fmt(a.gain_dbi, 0)} dBi` : "");
+		const state = s.keyed ? '<span class="badge b-tx">TX</span>' : '<span class="badge b-rx">RX</span>';
+		const last = s.keyed ? "transmitting" : s.last_tx_s === null ? "no TX yet" : "last TX " + ago(s.last_tx_s) + " ago";
+		return `<tr class="${s.keyed ? "keyed" : ""}">
+			<td><span class="call">${esc(s.call)}</span></td>
+			<td>${state} <span class="sub2">${last}</span></td>
+			<td><span style="font-family:var(--mono)">${grid6(s.lat, s.lon)}</span> <span class="sub2">${fmt(s.lat, 2)}, ${fmt(s.lon, 2)}</span></td>
+			<td>${esc(s.noise)}</td><td>${esc(ant)}</td>
+			<td class="num">${fmt(s.tx_w, 0)} W</td>
+			<td class="num">${fmt(s.noise_dbm_3k, 1)}</td>
+			<td class="num">${fmt(s.foF2, 1)} / ${fmt(s.muf3000, 1)}</td>
+			<td class="sub2">${esc(s.keying)}</td></tr>`;
+	}).join("");
+	$("stations").innerHTML = `<div class="tablewrap"><table><thead><tr><th>Call</th><th>State</th><th>Grid · position</th><th>Noise</th>
+		<th>Antenna</th><th class="num">Power</th><th class="num">Floor dBm/3k</th><th class="num">foF2 / MUF(3000)</th><th>Keying</th></tr></thead>
+		<tbody>${rows}</tbody></table></div>`;
+}
+
+function renderPaths() {
+	const list = S.stations;
+	if (list.length < 2) { $("paths").innerHTML = '<div class="empty">Paths appear when two or more stations are connected.</div>'; return; }
+	const P = {};
+	S.paths.forEach((p) => P[p.from + ">" + p.to] = p);
+	const head = list.map((s) => `<th>${esc(s.call)}</th>`).join("");
+	const body = list.map((tx) => "<tr><th class=\"rowh\"><span class=\"call\">" + esc(tx.call) + "</span> →</th>" + list.map((rx) => {
+		if (tx.id === rx.id) return '<td><span class="cell v-self">·</span></td>';
+		const p = P[tx.id + ">" + rx.id];
+		if (!p) return '<td><span class="cell v-closed">…</span></td>';
+		const snr = p.snr_db <= -900 ? "none" : fmt(p.snr_db, 1);
+		const live = tx.keyed && p.audible && !rx.keyed ? " live" : "";
+		const tip = `${tx.call} → ${rx.call}: ${p.verdict}, ${snr} dB, mode ${p.mode}, ${fmt(p.dist_km, 0)} km, ${p.taps} tap${p.taps === 1 ? "" : "s"}` +
+		            (p.audible ? "" : " (below the cut-off: silent)");
+		return `<td><span class="cell v-${esc(p.verdict)}${live}" title="${esc(tip)}">${snr}<small>${esc(p.mode)} · ${fmt(p.dist_km, 0)} km</small></span></td>`;
+	}).join("") + "</tr>").join("");
+	$("paths").innerHTML = `<div class="tablewrap"><table class="matrix"><thead><tr><th class="rowh">TX \\ RX</th>${head}</tr></thead><tbody>${body}</tbody></table></div>
+		<div class="legend"><span><span class="sw v-open"></span>open ≥ +3 dB</span><span><span class="sw v-marginal"></span>marginal −20…+3 dB</span>
+		<span><span class="sw v-closed"></span>closed &lt; −20 dB</span><span><span class="sw" style="box-shadow:0 0 0 2px var(--red)"></span>carrying audio now</span></div>`;
+}
+
+// ---- clock ticker: advance the simulated clock between polls
+function tick() {
+	if (!S) return;
+	const dt = (performance.now() - fetchedAt) / 1000;
+	const t = S.clock.sim_t + S.clock.compress * dt;
+	$("clock").textContent = utcHMS(t);
+	$("clock").title = localStr(t);
+	$("date").textContent = utcDate(t);
+}
+setInterval(tick, 250);
+
+async function poll() {
+	try {
+		const r = await fetch("/api/state", { cache: "no-store" });
+		if (!r.ok) throw new Error("HTTP " + r.status);
+		S = await r.json();
+		fetchedAt = performance.now();
+		if (!online) { online = true; $("conndot").className = "dot ok"; }
+		$("conntext").textContent = "live";
+		render();
+		tick();
+	} catch (e) {
+		online = false;
+		$("conndot").className = "dot bad";
+		$("conntext").textContent = "server unreachable";
+	}
+	setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body>
+</html>

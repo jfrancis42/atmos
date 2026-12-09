@@ -55,13 +55,15 @@ with the SWPC cache in `/state`:
 
 ```
 podman build -t atmos-server -f Containerfile .
-podman run -d --name atmos -p 7373:7373 -v atmos-cache:/state atmos-server
-podman run -d --name atmos -p 7373:7373 atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2 \
+podman run -d --name atmos -p 7373:7373 -p 8080:8080 -v atmos-cache:/state atmos-server
+podman run -d --name atmos -p 7373:7373 -p 8080:8080 atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2 \
     --khz 7100 --bind 0.0.0.0 --cache /state      # options after the image replace the default command
 ```
 
-The default command is `--now --khz 14300 --bind 0.0.0.0 --port 7373 --cache /state --threads 3`.
-There is no authentication: publish the port only where every client may use it.
+The default command is `--now --khz 14300 --bind 0.0.0.0 --port 7373 --cache /state --threads 3`; the
+web page is on 8080 (`EXPOSE 7373 8080`). The stations' protocol has no authentication: publish 7373 only
+where every client may use it. For the web page set a token with `-e ATMOS_WEB_TOKEN=...` (see *Web page
+and JSON API*).
 
 ## Options
 
@@ -92,6 +94,13 @@ There is no authentication: publish the port only where every client may use it.
 | `--status-every S` | 5 | seconds between unsolicited STATUS messages |
 | `--idle-timeout S` | 30 | drop a client that sends nothing for this long |
 | `--bench N` | — | CPU benchmark with N stations, everyone keyed; prints and exits |
+| `--web-port N` | 8080 | web page / JSON API port; 0 = any free port (printed on stdout as `web ADDR PORT`, after the `listening` line) |
+| `--web-bind ADDR` | 0.0.0.0 | web listen address — **all interfaces** by default |
+| `--web-token SECRET` | none (`$ATMOS_WEB_TOKEN`) | every change (POST) needs `Authorization: Bearer SECRET`; reads stay open |
+| `--no-web` | web on | no web page |
+
+Ranges (CLI and web API alike): SFI 50–400, Kp 0–9, SSN 0–400, foF2 0.5–30 MHz, foE 0.3–10 MHz, hmF2
+100–800 km, foEs 0.5–30 MHz, MUF(3000) 1–60 MHz (0 = model for these five), compress up to 100000.
 
 ## Levels: what the numbers mean
 
@@ -131,10 +140,115 @@ There is no authentication: publish the port only where every client may use it.
   STATUS (`wx.sfi_source` etc.).
 - The first fetch happens at startup, before the port opens (up to ~15 s per file if the network hangs);
   refreshes run in a background thread and never block audio. A new value triggers a recompute of every
-  pair, spread over the following ticks.
+  pair, spread over the following ticks. In manual mode only the cache is read at startup (so the web page
+  can show the last SWPC values); nothing is fetched until the source is switched to SWPC.
 - Not fetched (yet): foF2 / MUF maps (ionosondes, prop.kc2g.com-style). The `IonoSource` hook in
   `hfprop.hpp` is where they would go.
 - User-Agent `atmos-server/0.1`. No credentials.
+
+## Web page and JSON API
+
+`http://<host>:8080/` serves a single self-contained page (no external fonts, scripts or images; works
+offline) that polls `GET /api/state` once a second and sends changes to the two POST endpoints. The same
+API serves scripts:
+
+```
+curl -s http://atmos:8080/api/state | jq .wx
+curl -s -X POST -H 'Content-Type: application/json' -d '{"kp":5,"foF2":null}' http://atmos:8080/api/settings
+curl -s -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer SECRET' -d '{}' http://atmos:8080/api/swpc/refresh
+```
+
+| method, path | what |
+|---|---|
+| `GET /` | the page (`text/html`, with a restrictive Content-Security-Policy) |
+| `GET /api/state` | everything the page shows (below) |
+| `POST /api/settings` | partial update: a JSON object with any of the keys below. 200 + the new state |
+| `POST /api/swpc/refresh` | source := SWPC, SFI/Kp/SSN overrides cleared, fetch now. 202 + the state (`wx.swpc.fetching` true until the fetch is done) |
+| `GET /healthz` | `ok` (`text/plain`) |
+
+**POST rules.** The body must be sent with `Content-Type: application/json` (else **415**; a cross-site HTML
+form cannot send that type without a CORS preflight, which this server never answers, so another web page
+in a LAN user's browser cannot change the band). With `--web-token`, a missing or wrong
+`Authorization: Bearer <token>` gets **401** with `WWW-Authenticate: Bearer`. A request is validated as a whole
+before anything changes: one bad key and nothing is applied (**400** `{"error": "..."}`, naming the key and
+its range).
+
+**`POST /api/settings` keys** (all optional):
+
+| key | value | effect |
+|---|---|---|
+| `wx_source` | `"swpc"` \| `"manual"` | to manual: SFI/Kp/R12 start from the values in use (the band does not jump); to SWPC: the overrides are cleared and a fetch runs if one is due |
+| `sfi`, `kp`, `ssn` (or `r12`) | number, or `null` | manual value; under SWPC a number **overrides** the fetched value and `null` clears the override. `ssn: null` = derived from SFI |
+| `foF2`, `foE`, `hmF2`, `foEs`, `muf3000` | number, or `null`/`0` | global ionosphere override, as `--foF2` etc.; `null` or 0 = back to the model |
+| `sporadic_e` | bool | random sporadic-E patches on/off (`--no-es`) |
+| `es_seed` | integer ≥ 0 | their seed |
+| `utc` | `"now"` or `"YYYY-MM-DD HH:MM"` (UTC, 1950–2099) | jump the simulated clock |
+| `compress` | number, (0, 100000] | the clock rate (× real time; audio is always real time) |
+| `centre_khz` / `khz` | — | **409**: cannot change while running (below) |
+
+Any other key is a **400**. Changes take effect at the mixer's next tick (20 ms): new drivers or a clock
+change mark every pair for recompute (32 pairs a tick, so 16 stations' 240 pairs take ~160 ms), not after
+the `--recompute` interval. A clock change is waited for (up to 300 ms) so the reply already shows it.
+Forced SWPC fetches are limited to one a minute (the page may be public; NOAA's servers are not ours to
+hammer): inside the minute a refresh still runs, but each file is fetched only when its normal interval
+(SFI 1 h, Kp 15 min, SSN 1 day) is due (`"forced": false` in the reply).
+
+**`GET /api/state`** (abridged):
+
+```json
+{"version": "0.3.0", "server": "atmos-server 0.3.0 (flavor 2 stage 2)", "auth_required": false,
+ "centre_khz": 14300, "centre_khz_live": false, "segment_lo_khz": 14298.5, "segment_hi_khz": 14301.5,
+ "clock": {"sim_utc": "2026-12-06T18:00:05Z", "sim_t": 1796580005, "compress": 1, "wall_utc": "...", "wall_t": 1796833053,
+           "offset_s": -253048, "live": false},
+ "wx": {"source": "swpc",
+        "sfi": {"value": 142, "source": "manual", "text": "manual", "manual": 142},
+        "kp":  {"value": 2, "source": "swpc", "text": "swpc, 2026-12-09T12:00:00", "manual": null},
+        "r12": {"value": 70.1, "source": "swpc", "text": "swpc, mean of 6 months to 2026-11", "manual": null},
+        "swpc": {"network": true, "available": true, "fetching": false, "loaded_utc": "2026-12-09T16:23:06Z",
+                 "sfi": {"value": 121, "source": "swpc", "age_s": 5, "time_tag": "..."}, "kp": {...}, "ssn": {...},
+                 "notes": []}},
+ "iono": {"ref": {"lat": 44.5, "lon": -80.5, "what": "midpoint of 4 stations"},
+          "foF2": {"value": 9.5, "override": 9.5}, "foE": {"value": 2.89, "override": null},
+          "hmF2": {...}, "foEs": {...}, "muf3000": {...}, "m3000": 3},
+ "sporadic_e": {"random": true, "seed": 1, "fixed_foEs": null},
+ "stations": [{"id": 4, "call": "W0AAA", "lat": 39.74, "lon": -104.99, "noise": "residential",
+               "antenna": {"type": "dipole", "height_m": 10}, "tx_w": 100, "keying": "vox", "keyed": true,
+               "last_tx_s": 0, "noise_dbm_3k": -98.6, "foF2": 9.5, "muf3000": 28.5}],
+ "paths": [{"from": 4, "to": 1, "snr_db": 27.1, "verdict": "open", "mode": "1F2", "audible": true, "dist_km": 897, "taps": 2}],
+ "stats": {"stations": 4, "max_stations": 16, "load": 0.021, "late_ticks": 0, "uptime_s": 5.2, "tick": 260}}
+```
+
+- `wx.*.source`: `swpc` (fetched), `cache` (the SWPC cache; `text` gives its age), `manual`, `default`, or
+  for R12 `derived` (from SFI). `wx.swpc` is the last SWPC load itself, whether or not it is in use.
+  `notes` lists what that load logged (fetch failures, cache fallbacks).
+- `iono` is the model at one reference point: the midpoint of the connected stations (40N 95W with none).
+  Each station also carries its own control-point `foF2` and `muf3000`. `foEs` 0 = no Es patch there.
+- `stations` and `paths` come from a snapshot the mixer publishes every 200 ms; `keyed` is "transmitting in
+  that tick", `last_tx_s` the seconds since it last transmitted (`null` = not yet). `paths` are ordered
+  pairs (`from` transmits, `to` listens), as in STATUS.
+- Times are UTC.
+
+**What cannot be changed at runtime, and why.** The **centre frequency**: the server itself could rebuild
+everything (it already does for new drivers), but stations learn it once, in WELCOME, and do not re-read
+it — atmos-radio, for one, maps its dial from that value — so a live change would leave every connected
+station showing the wrong frequency. Restart with `--khz`. Also fixed: the station cap, block size, noise
+reference, fading/interference switches, VOX and recompute settings (they shape the per-station DSP
+state built at join time; none is a band condition).
+
+**The HTTP server** (`server/http.hpp`) is deliberately small: HTTP/1.1, GET/HEAD/POST, bodies by
+`Content-Length` only (`Transfer-Encoding` → 501, POST without a length → 411), keep-alive and pipelining.
+It is bounded so that a bad or hostile client cannot hurt the audio: request head ≤ 16 KiB and 100 header
+lines (431), body ≤ 64 KiB (413), 64 connections (more get 503), 10 s for a request to arrive (408),
+30 s idle keep-alive. It is one thread doing non-blocking `poll()`; it never blocks on a client, and it
+touches the mixer only through a snapshot copy and two short locks (settings, clock request). The SWPC
+fetch runs on the space-weather thread, never on the web or mixer thread.
+
+**Security.** No token = **anyone who can reach the port can change the band** (reads are always open).
+`--web-token` / `$ATMOS_WEB_TOKEN` protects changes; the environment variable keeps the token out of `ps`
+and container command lines. Plain HTTP: the token is sent in the clear, so expose the page beyond a
+trusted LAN only behind a TLS proxy. The page itself loads nothing from elsewhere and is served with a
+Content-Security-Policy that forbids it. Changes are logged with the client address
+(`web: settings from 10.1.0.10: {...}`), refused tokens too.
 
 ## Protocol, version 1
 
@@ -218,7 +332,8 @@ marginal −20…+3, closed < −20. `load` is the DSP time as a fraction of rea
 
 - **Threads:** an I/O thread (`poll()` over the listening socket and every client; parses frames, queues
   TX audio, answers PING/HELLO), a mixer thread that ticks every block period on the monotonic clock, a
-  pool of DSP workers it hands each tick's channel work to, and (in swpc mode) a space-weather thread.
+  pool of DSP workers it hands each tick's channel work to, a space-weather thread (refreshes SWPC while
+  the source is SWPC, or when the web page asks) and the web thread.
   Sends are non-blocking; a client more than 5 s behind on reading is dropped.
 - **Each tick:** take one block of TX audio from every station, decide who is keyed, run every audible
   pair whose transmitter is on the air through its `Stream` (in parallel), run every un-muted receiver's
@@ -274,8 +389,9 @@ a pair is about 8× cheaper. Measured on this machine only; the container's core
   direction). A 48 kHz client resamples on its side.
 - **No AGC, no SSB filter, no radio offsets** (frequency offset, clock ppm) — simplex-sim has these as
   per-receiver options; they are not ported yet. There is no ALC either.
-- **No authentication and no encryption.** Bind it to a LAN address only (or loopback). Anyone who can
-  reach the port can register a station.
+- **No authentication and no encryption** on the stations' protocol. Bind it to a LAN address only (or
+  loopback). Anyone who can reach the port can register a station. The web page has optional token
+  protection for changes (above), but no TLS.
 - **One segment per process.** Several segments = several processes on different ports.
 - **Station positions are fixed** for the life of a connection (re-register to move).
 - **The propagation model** is the stage-1 parametric approximation; see `docs/propagation.md` for what
@@ -285,8 +401,10 @@ a pair is about 8× cheaper. Measured on this machine only; the container's core
 
 ## Files
 
-- `server/atmos-server.cpp` — the server; `server/swpc.hpp` — SWPC fetch + cache; `server/Makefile`.
+- `server/atmos-server.cpp` — the server; `server/swpc.hpp` — SWPC fetch + cache; `server/http.hpp` — the
+  small HTTP server; `server/web_ui.html` — the web page (turned into `web_ui.inc` by `server/Makefile`).
 - `include/atmos/proto.hpp` — the wire format; `include/atmos/client.hpp` — the client library;
   `include/atmos/json.hpp` — the small JSON reader/writer both use.
 - `examples/atmos-client.cpp` — a test station (send a tone or a WAV, record a WAV, print STATUS).
-- `tests/server_test.cpp` — the end-to-end test (`cd tests && make test`).
+- `tests/server_test.cpp` — the end-to-end test; `tests/web_test.cpp` — the web page / API test (`cd tests &&
+  make test`).

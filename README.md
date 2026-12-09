@@ -1,6 +1,6 @@
 # atmos — a realistic HF channel simulator (C++17, header-only)
 
-**Version 0.2.2** (2026-12-09; `ATMOS_VERSION` in `include/hfsim/version.hpp`). See [Changes](#changes).
+**Version 0.3.0** (2026-12-09; `ATMOS_VERSION` in `include/hfsim/version.hpp`). See [Changes](#changes).
 
 > **STATUS: pre-release.** This is a working, self-contained library, but it has **not yet
 > passed its accuracy gate** (validation against recorded real off-air HF). Treat the numbers as
@@ -201,10 +201,28 @@ A client is a few lines with `include/atmos/client.hpp` (lockstep: answer each 2
 block). The protocol (framed TCP, JSON registration and status, S16LE audio), the level conventions, the
 space-weather sources and fallback, the measured CPU cost (~0.7 % of a core per pair direction here; the
 default cap of 16 needs ~1.7 cores even with every station keyed) and what is untested are in
-[`docs/server.md`](docs/server.md). No authentication: bind it to loopback or a LAN address only.
+[`docs/server.md`](docs/server.md). The stations' protocol has no authentication: bind it to loopback or a
+LAN address only.
+
+**Web page (port 8080).** The server also serves a dark-themed instrument panel at
+`http://<host>:8080/` (all interfaces by default; `--web-port N`, `--web-bind ADDR`, `--no-web`). It shows,
+live, the centre frequency, the simulated UTC and clock rate, the space weather in use (SFI, Kp, R12) and
+where each value came from (SWPC live, SWPC cache and its age, manual, default), the ionosphere (foF2,
+foE, hmF2, foEs, MUF(3000), and which are overridden), sporadic E, every connected station (keyed ones
+highlighted) and the predicted SNR of every path. From it you can switch the space weather between SWPC
+and manual, set SFI/Kp/R12, set or clear each ionosphere override, turn random sporadic E on or off, jump
+the simulated clock or send it back to now, change its rate, and pull live values from SWPC. Changes take
+effect at once (every path is recomputed). The centre frequency is shown but cannot be changed while
+running: stations read it once, when they connect. Behind the page is a small JSON API (`GET /api/state`,
+`POST /api/settings`, `POST /api/swpc/refresh`), documented in `docs/server.md`.
+
+**Security:** without `--web-token SECRET` (or `$ATMOS_WEB_TOKEN`), **anyone who can reach port 8080 can
+change the band.** With a token, every change needs `Authorization: Bearer SECRET` (the page asks once and
+keeps it in the browser's local storage); reading stays open. It is plain HTTP: the token crosses the
+network in the clear, so put a TLS proxy in front before exposing the page beyond a trusted LAN.
 
 A `Containerfile` in the repository root builds the server into an image (`podman build -t atmos-server
--f Containerfile .`; `podman run -d -p 7373:7373 -v atmos-cache:/state atmos-server`). By default the
+-f Containerfile .`; `podman run -d -p 7373:7373 -p 8080:8080 -v atmos-cache:/state atmos-server`). By default the
 container models 14300 kHz as it is right now (`--now`); give other server options after the image
 name to change that.
 
@@ -361,6 +379,17 @@ Still to do before a standalone public release:
 
 ## Changes
 
+- **0.3.0 (2026-12-09)** — atmos-server serves a web page and JSON API on port 8080 (all interfaces; `--web-port`,
+  `--web-bind`, `--no-web`): live state, and runtime changes to the space-weather source and values, the
+  ionosphere overrides, sporadic E and the simulated clock (jump, back to now, rate), plus "pull live values
+  from SWPC". Optional write protection with `--web-token` / `$ATMOS_WEB_TOKEN`. A small built-in HTTP/1.1
+  server on its own thread (`server/http.hpp`; no new dependencies); the page (`server/web_ui.html`) is
+  embedded at build time. The SWPC thread now always runs, refreshing only while the source is SWPC; in
+  manual mode the cache is read at startup so the page can show the last SWPC values. Values the CLI and
+  the API both take are now range-checked (SFI 50–400, Kp 0–9, SSN 0–400, foF2 0.5–30 MHz, foE 0.3–10 MHz,
+  hmF2 100–800 km, foEs 0.5–30 MHz, MUF(3000) 1–60 MHz, compress ≤ 100000; 0 still means "model" for the
+  overrides). `--version` and WELCOME's `server` now carry the real version (they said 0.1). New test
+  `tests/web_test`. The audio path and the protocol are unchanged.
 - **0.2.2 (2026-12-09)** — Demo `examples/nvis-net/`: a simulated 40 m NVIS net with synthesized voices on a
   private server (`nvis-net.sh`), and a receive-only listening station that plays any atmos server live
   (`listen.sh`). `atmos-client --stdout` streams what a station hears as raw S16LE; `--duration 0` stays on
