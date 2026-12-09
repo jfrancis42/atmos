@@ -337,9 +337,13 @@ archive, autoscaled), sunspot number from SILSO (SN v2, 13-month smoothed):
 Days were sampled across each span, not every day.
 (log-RMS 0.12 ≈ 12 %.) For NVIS the morning matters most: at Boulder in December the maps are right within
 2 % at 07–08 local, where the old hand fit was 30–41 % low (it had 40 m NVIS opening ~1.5 h late). The maps
-run 8–16 % high at Boulder from 09 to 16 local in December, and up to 25 % high at 17–18; Dourbes and the other
-stations show no such daytime excess, so no correction was fitted (one tuned to one station would be wrong elsewhere). The
-live corrections exist for exactly this.
+run high by day in winter over the southern and central United States: December 09–16 local, +8–16 % at
+Boulder, +7–12 % at Austin and +4–17 % at Eglin (up to 25 % at Boulder at 17–18), while Wallops Island
+(+1–5 %), Dourbes (−3 to +4 %) and Juliusruh (0 to +8 %, +15 % at 16) are close. For 40 m NVIS at Boulder that
+means the model has the band open at midday on more December days than the ionosonde did (about 57 % against
+44 % at 12 local). No correction was fitted: it would be a regional patch from three stations, and where an
+ionosonde reports live, the live correction removes the bias near it. A fitted regional correction is
+a candidate follow-up.
 
 **Against VOACAP** (voacapl 0.7.7, same CCIR maps, isotropic antennas, 100 W, residential noise; 3 origins
 × 7 distances × 4 months × 2 sunspot numbers × 24 h × 8 frequencies, 32,256 cases; the scripts are in
@@ -361,7 +365,8 @@ toward VOACAP for short paths.** Night medians are survivor-biased (spot counts 
 - **foF2 is a monthly median** plus corrections from live ionosondes within ~2,000 km. No day-to-day
   variability is modelled where no ionosonde is near; the maps are weakest at high latitudes and in the
   equatorial anomaly (as in VOACAP).
-- **Daytime winter foF2 may run high** over central North America (Boulder: 8–16 %); see *Validation*.
+- **Daytime winter foF2 runs high** over the southern and central United States (Boulder, Austin, Eglin:
+  about 10–15 %), so winter-midday NVIS is a little optimistic there; see *Validation*.
 - **Atmospheric noise** is a shape, not P.372's maps.
 - **Sporadic-E** probabilities and intensities are guesses with the right climatological shape.
 - **Chordal, grey-line focusing, Doppler spread and shift values** are heuristics.
