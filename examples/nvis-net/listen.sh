@@ -69,7 +69,7 @@ echo "listen.sh: $CALL at $LAT, $LON listening on $HOST:$PORT${RECORD:+, recordi
 FIFO=$(mktemp -u "${TMPDIR:-/tmp}/atmos-listen.XXXXXX")
 mkfifo "$FIFO" || exit 1
 "${SINK[@]}" < "$FIFO" & SINK_PID=$!
-"$CLIENT" "${STATION[@]}" --stdout > "$FIFO" & CLIENT_PID=$!
+"$CLIENT" "${STATION[@]}" --stdout --agc > "$FIFO" & CLIENT_PID=$!   # --agc: a radio's AGC, so the static is heard between overs
 trap 'kill $CLIENT_PID 2>/dev/null' INT TERM
 while kill -0 $CLIENT_PID 2>/dev/null; do wait $CLIENT_PID; done
 wait $SINK_PID

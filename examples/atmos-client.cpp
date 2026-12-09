@@ -84,6 +84,9 @@ static void usage()
 	    "  --record FILE.wav     record everything this station hears (9600 Hz mono 16-bit)\n"
 	    "  --stdout              stream what this station hears to stdout as it arrives: raw 16-bit\n"
 	    "                        little-endian mono at 9600 Hz, e.g. | aplay -t raw -f S16_LE -r 9600 -c 1\n"
+	    "  --agc [DB]            a receiver AGC on what is streamed or recorded, as a radio has: fast\n"
+	    "                        attack, 0.25 s hang, 20 dB/s release, gain up to DB (default 40). Without\n"
+	    "                        it the band's static sits 25-40 dB under a strong station: inaudible.\n"
 	    "  --tone HZ             transmit a tone ...\n"
 	    "  --send FILE.wav       ... or a WAV file (9600 Hz mono 16-bit)\n"
 	    "  --tone-rms R          tone RMS (default 5657 = the server's full-power reference)\n"
@@ -102,6 +105,7 @@ int main(int argc, char **argv)
 	atmos::Registration reg;
 	double duration = 10, tone = 0, tone_rms = 5657, tx_at = 2, tx_len = 3;
 	bool show_status = false, have_lat = false, have_lon = false, to_stdout = false;
+	double agc_max_db = 0;   // --agc: 0 = off
 	auto need = [&](int &i) -> const char * { if (i + 1 >= argc) { std::fprintf(stderr, "missing value after %s\n", argv[i]); std::exit(2); } return argv[++i]; };
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
@@ -128,6 +132,7 @@ int main(int argc, char **argv)
 		else if (a == "--tx-len") tx_len = std::atof(need(i));
 		else if (a == "--status") show_status = true;
 		else if (a == "--stdout") to_stdout = true;
+		else if (a == "--agc") { agc_max_db = 40; if (i + 1 < argc && argv[i + 1][0] != '-') agc_max_db = std::atof(argv[++i]); }
 		else if (a == "-h" || a == "--help") { usage(); return 0; }
 		else { std::fprintf(stderr, "unknown option %s (--help)\n", a.c_str()); return 2; }
 	}
@@ -160,6 +165,26 @@ int main(int argc, char **argv)
 	const long total = duration > 0 ? long(duration * 9600) : -1, tx_start = long(tx_at * 9600);   // --duration 0: until killed
 	FILE *status_out = to_stdout ? stderr : stdout;   // stdout carries the audio then
 	std::vector<int16_t> rx, tx, rec;
+	// Receiver AGC (--agc): a peak follower with a fast attack, a hang, then a slow release; the gain brings
+	// the envelope to the target, at most agc_max_db. Between overs it rises and the static comes up, as on
+	// a real radio; a strong station pulls it down within a few milliseconds.
+	struct Agc {
+		double max_gain = 1, env = 0, hang = 0;
+		// atmos-radio's receive AGC constants: 2 ms attack, 0.25 s hang, then 20 dB/s down
+		const double target = 8000, att = 1.0 - std::exp(-1.0 / (0.002 * 9600)), rel = std::pow(10.0, -20.0 / 20.0 / 9600.0), hang_s = 0.25;
+		void run(std::vector<int16_t> &x)
+		{
+			for (auto &v : x) {
+				const double a = std::fabs(double(v));
+				if (a > env) { env += (a - env) * att; hang = hang_s * 9600; }
+				else if (hang > 0) hang -= 1;
+				else env *= rel;
+				const double g = std::min(max_gain, target / std::max(env, 1.0));
+				v = int16_t(std::clamp(std::lround(double(v) * g), -32767L, 32767L));
+			}
+		}
+	} agc;
+	agc.max_gain = std::pow(10.0, agc_max_db / 20.0);
 	long n = 0, muted = 0, underruns = 0;
 	long seen_status = 0;
 	while (total < 0 || n < total) {
@@ -167,6 +192,7 @@ int main(int argc, char **argv)
 		if (!cl.recv_audio(rx, nullptr, &flags)) { std::fprintf(stderr, "atmos-client: %s\n", cl.last_error().c_str()); break; }
 		if (flags & atmos::proto::kFlagMuted) muted++;
 		if (flags & atmos::proto::kFlagUnderrun) underruns++;
+		if (agc_max_db > 0) agc.run(rx);
 		if (!record.empty()) rec.insert(rec.end(), rx.begin(), rx.end());
 		if (to_stdout && !rx.empty()) {   // little-endian whatever the host
 			std::vector<uint8_t> b(rx.size() * 2);
