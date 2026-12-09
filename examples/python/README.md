@@ -18,19 +18,29 @@ docstring. The API itself is documented in [`docs/api.md`](../../docs/api.md); t
 
 Every script takes:
 
-- `--url URL` — the server (default `$ATMOS_URL`, else `http://127.0.0.1:8080`)
+- `--url ADDR` (or `--server ADDR`) — the server (default `$ATMOS_URL`, else `http://127.0.0.1:8080`):
+  `host` tries `https://host`, then `http://host` and `http://host:8080`; `host:port` tries https then
+  http on that port; `https://...` / `http://...` only that. Plain http to another machine prints a
+  WARNING on stderr (passwords and tokens are then unencrypted). Same rules as atmos-client and
+  atmos-radio: [`docs/api.md`](../../docs/api.md#clients-server-addresses-https-and-the-fallback-to-http)
+- `--ca-file FILE` — trust only the CA certificates in that PEM file (default `$ATMOS_CA_BUNDLE`, else the
+  system's); `--insecure` — do not check the certificate (warns). A certificate that fails the check is
+  an error, never a reason to fall back to http
 - `--user NAME --password PASS` — the login on a server run with `--web-user`/`--web-password` (default
   `$ATMOS_WEB_USER` / `$ATMOS_WEB_PASSWORD`; prefer the variables, a command line is visible to other users)
 - `--token TOKEN` — the admin token on a server run with `--web-token` (default `$ATMOS_WEB_TOKEN`)
 - registering a station on a server run with `--station-password`: `$ATMOS_STATION_PASSWORD`
 
 Authentication is off on a default server, so none of these is needed there. Over plain HTTP the
-password and token are readable on the network: use a TLS proxy in front for anything public (the scripts
-take an `https://` URL for the REST calls; `atmos_station.py`'s WebSocket client speaks `ws://` only).
+password and token are readable on the network: use a TLS proxy in front for anything public; the scripts
+then use https for the REST calls and `wss://` for `atmos_station.py`'s audio (Python's `ssl` module, still
+standard library only). With Python 3.13 and later the certificate check is strict (RFC 5280): a home-made
+CA certificate needs `basicConstraints=critical,CA:TRUE` and `keyUsage=keyCertSign`.
 
 ## Examples
 
 ```
+./atmos_state.py --url atmos.example.org          # https, else http (warns)
 ./atmos_state.py --url http://atmos:8080
 ./atmos_spaceweather.py manual --sfi 180 --kp 5
 ./atmos_spaceweather.py iono --foF2 9.5
@@ -45,7 +55,7 @@ In your own code:
 ```python
 from atmos_api import AtmosClient, parse_audio
 
-api = AtmosClient("http://atmos:8080")            # user=..., password=... or token=... when needed
+api = AtmosClient("atmos.example.org")             # user=..., password=... or token=...; ca_file=..., insecure=...
 print(api.state()["wx"]["sfi"])
 api.settings(kp=5, foF2=None)                      # None clears an override
 

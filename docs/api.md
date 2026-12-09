@@ -13,11 +13,15 @@ Python examples using this API (standard library only): [`examples/python/`](../
 - [Station endpoints](#station-endpoints): `POST /api/stations`, `GET /api/stations`,
   `GET|PATCH|DELETE /api/stations/{id}`, the audio WebSocket `GET /ws/stations/{id}`
 - [Status codes](#status-codes), [rate limits](#rate-limits), [persistence](#persistence)
+- [Clients: server addresses, https and the fallback to http](#clients-server-addresses-https-and-the-fallback-to-http)
+  (atmos-client, atmos-radio, the client library, the Python examples), and an
+  [nginx configuration](#tls-in-front-nginx) for a public server
 
 ## Conventions
 
-- **Base URL:** `http://HOST:8080` (`--bind` / `--port` change it). Plain HTTP; see the security note under
-  *Authentication*. `GET /healthz` answers `ok` (text/plain) and is never authenticated.
+- **Base URL:** `http://HOST:8080` (`--bind` / `--port` change it). The server itself speaks plain HTTP;
+  for https put a TLS proxy in front ([nginx below](#tls-in-front-nginx)), e.g. `https://HOST` on 443.
+  `GET /healthz` answers `ok` (text/plain) and is never authenticated.
 - **Bodies are JSON** and every `POST` / `PATCH` must carry `Content-Type: application/json` (else **415**)
   and a `Content-Length` (else **411**; chunked bodies get **501**). Bodies are at most 64 KiB. A cross-site
   HTML form cannot send that content type without a CORS preflight, and this server never answers one, so
@@ -52,7 +56,8 @@ it, and register stations. The page and the startup log say so. Three independen
 
 > **Plain HTTP sends the password and the tokens readable by anyone on the path.** Basic authentication is
 > base64, not encryption. Use these switches as a lock on a network you trust, and put a TLS proxy (nginx,
-> Caddy, ...) in front before exposing the port beyond it. Prefer the environment variables or
+> Caddy, ...; [below](#tls-in-front-nginx)) in front before exposing the port beyond it. The atmos clients
+> try https first and warn when they end up on plain http. Prefer the environment variables or
 > `--web-password-file`: a command line is visible to every user of the machine (`ps`).
 
 ## Admin endpoints
@@ -289,3 +294,113 @@ startup **over** the command line, with a log line naming every restored group:
 
 Stations are not persisted: after a server restart every client registers again (atmos 2.x clients do it
 by themselves).
+
+## Clients: server addresses, https and the fallback to http
+
+`atmos-client`, `atmos-radio`, the client library (`include/atmos/client.hpp`, transport in
+`include/atmos/net.hpp`) and the Python examples (`examples/python/atmos_api.py`) read a server address the
+same way:
+
+| `--server` | tried, in order |
+|---|---|
+| `host` | `https://host:443`, then `http://host:80`, then `http://host:8080` |
+| `host:port` | `https://host:port`, then `http://host:port` |
+| `https://host[:port]` (or `wss://`) | only that; port 443 by default |
+| `http://host[:port]` (or `ws://`) | only that; port 80 by default |
+
+A path after the address is ignored; IPv6 literals go in brackets (`[::1]:8080`). The first endpoint that
+answers `GET /api/state` like an atmos server (200 with `"server": "atmos-server ..."`, or 401 with
+`realm="atmos"`; a server run with `--no-web` answers 404 there and is recognised by `GET /healthz`
+answering `ok`) is used for everything: the REST calls and the audio WebSocket (`wss://` over https,
+`ws://` over http). The probe sends no credentials. `atmos-client --host H --port N` (the old form) is
+plain `http://H:N`, as before; the clients' default is `http://127.0.0.1:8080`, a server on the same
+machine.
+
+So `--server atmos.example.org` reaches a public server behind a TLS proxy on 443, and the same command
+still works against a LAN server on 8080 that has no proxy (the server needs no root to listen on 8080).
+
+**The fallback to plain http warns.** Landing on plain http to another machine prints, on stderr (and on
+atmos-radio's front panel, `PLAIN HTTP: NOT ENCRYPTED`):
+
+```
+WARNING: https failed (cannot connect to https://atmos.example.org: Connection refused); falling back to plain
+http at http://atmos.example.org: all traffic, including the station token and any passwords, is unencrypted.
+```
+
+Asking for `http://` on purpose gets a shorter warning; plain http to `127.x.x.x`, `::1` or `localhost`
+gets none (it never leaves the machine). The client library returns the text from
+`Client::transport_warning()` and sends it as an `Event::Warning`.
+
+**Certificates are always checked**: the chain against the trusted CAs and the host name (or IP address)
+against the certificate. A certificate that fails is a **hard error, never a reason to try plain http**:
+otherwise anyone on the path could force the downgrade by presenting a bad certificate. The message says
+what failed, e.g. `certificate verification failed for https://atmos.example.org: certificate has expired`.
+The fallback happens only when TLS cannot be set up at all: nothing listening, no answer, or the port
+answering in plain HTTP instead of TLS. (An attacker who can block port 443 can still cause the fallback;
+that is what the warning is for. Use `https://host` to forbid it.)
+
+- `--ca-file FILE` (Python: `--ca-file`; library: `TlsOptions::ca_file`) trusts **only** the CA
+  certificates in that PEM file, for a server with a private CA. Without it `$ATMOS_CA_BUNDLE` is used if
+  set (the atmos AppImage sets it to the system's bundle), else the system's trust store (OpenSSL's
+  default paths plus the usual bundle files on Linux; the Windows certificate store on Windows).
+- `--insecure` skips the check entirely and warns (`certificate checking is off`); anyone on the path can
+  then pose as the server.
+- TLS 1.2 or later. Linux builds use OpenSSL (`-lssl -lcrypto`); the Windows build of atmos-radio uses
+  Schannel, part of Windows, so the zip ships no TLS library and no CA bundle. Build the library with
+  `-DATMOS_NO_TLS` (`make NO_TLS=1` in `examples/`) to do without OpenSSL: https is then refused and a
+  bare host is tried over plain http only.
+
+**`host:port` on a plain-HTTP port** is quick: a plain-HTTP server says nothing to a TLS hello (it waits
+for a request line), so after 0.4 s with no answer the client asks the same port in plain HTTP, and uses
+it (with the warning) if it answers as atmos; if it does not, the TLS handshake gets its full time (a slow
+TLS server). A closed or filtered port costs at most 5 s per endpoint while probing.
+
+**Reconnecting** keeps to the endpoint that worked. After 3 attempts in a row with no answer at all from
+it, the client runs the whole list again from the start (the server may have moved from http to https or
+back) and says so (`the server is now at http://... (was https://...)`, with the warning if it is plain
+http now). The Python client does the same after 3 failed requests in a row.
+
+**Testing without root:** `$ATMOS_BARE_PORTS` replaces the list tried for a bare host, e.g.
+`ATMOS_BARE_PORTS=https:8443,http:8081,http:8080` (the C++ clients and the Python examples).
+
+### TLS in front: nginx
+
+atmos-server stays on plain HTTP (bind it to 127.0.0.1 when nginx runs on the same machine); nginx
+terminates TLS and proxies everything, the WebSocket upgrade included. One server block for 443 and one
+for 80; **port 80 must proxy, not redirect to https**, or the clients' plain-http fallback finds no atmos
+server there (the probe does not follow redirects). Example for
+`atmos.example.org` (a wildcard certificate works the same):
+
+```nginx
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name atmos.example.org;
+    ssl_certificate     /etc/letsencrypt/live/example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.org/privkey.pem;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;          # the audio WebSocket
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;                        # the server pings every 10 s; be generous
+        proxy_send_timeout 3600s;
+        proxy_buffering off;                             # audio every 20 ms: do not batch it
+    }
+}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name atmos.example.org;
+    location / { proxy_pass http://127.0.0.1:8080; proxy_http_version 1.1;
+                 proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection $connection_upgrade;
+                 proxy_set_header Host $host; proxy_read_timeout 3600s; proxy_buffering off; }
+}
+```
+
+`ssl_certificate` must be the **full chain** (leaf and intermediates): the clients do not fetch missing
+intermediates. Behind a proxy every station appears to the server with the proxy's address, so the
+server's logs of refused credentials show 127.0.0.1.

@@ -11,6 +11,9 @@
 //   ./atmos-client --call K0BBB --lat 39.1 --lon -94.6 --record kc.wav --duration 8 --status
 //
 // Audio is 16-bit mono at 9600 Hz both ways (WAV files in and out must be that format).
+//
+// A public server: --server atmos.example.org tries https (port 443) first, then plain http on 80 and 8080,
+// and warns on stderr if it ends up on plain http (see --help).
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -69,8 +72,18 @@ static void usage()
 {
 	std::printf(
 	    "usage: atmos-client --call CALL --lat LAT --lon LON [options]\n"
-	    "  --server URL          server: ws://host:8080, http://host:8080, host:port or host (default 127.0.0.1:8080)\n"
-	    "  --host H --port N     the same as --server H:N\n"
+	    "  --server ADDR         the server (default http://127.0.0.1:8080):\n"
+	    "                          host            https://host:443, then http://host:80, then http://host:8080\n"
+	    "                          host:port       https://host:port, then http://host:port\n"
+	    "                          https://host[:port] or http://host[:port]   only that (wss://, ws:// the same)\n"
+	    "                        Ending up on plain http to another machine prints a WARNING: the station token\n"
+	    "                        and passwords then cross the network unencrypted.\n"
+	    "  --host H --port N     plain http to exactly H:N (the old form; the same as --server http://H:N)\n"
+	    "  --ca-file FILE        trust only the CA certificates in FILE (PEM) for https (default $ATMOS_CA_BUNDLE,\n"
+	    "                        else the system's certificates). A certificate that fails the check is an error,\n"
+	    "                        never a reason to fall back to http.\n"
+	    "  --insecure            do not check the server's certificate at all (warns; anyone on the path can pose\n"
+	    "                        as the server)\n"
 	    "  --no-reconnect        exit when the connection drops (default: reconnect, also after a frequency change)\n"
 	    "  --station-password P  a server run with --station-password (default $ATMOS_STATION_PASSWORD)\n"
 	    "  --tx-password P       a server run with --tx-password: needed to transmit there; without it the\n"
@@ -96,7 +109,8 @@ int main(int argc, char **argv)
 {
 	std::string host = "127.0.0.1", record, sendfile, antenna, server;
 	int port = atmos::proto::kDefaultPort;
-	bool reconnect = true;
+	bool reconnect = true, host_port = false;
+	atmos::TlsOptions tls;
 	std::string station_pw = std::getenv("ATMOS_STATION_PASSWORD") ? std::getenv("ATMOS_STATION_PASSWORD") : "";
 	std::string tx_pw = std::getenv("ATMOS_TX_PASSWORD") ? std::getenv("ATMOS_TX_PASSWORD") : "";
 	atmos::Registration reg;
@@ -105,12 +119,14 @@ int main(int argc, char **argv)
 	auto need = [&](int &i) -> const char * { if (i + 1 >= argc) { std::fprintf(stderr, "missing value after %s\n", argv[i]); std::exit(2); } return argv[++i]; };
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
-		if (a == "--host") host = need(i);
+		if (a == "--host") { host = need(i); host_port = true; }
 		else if (a == "--server") server = need(i);
+		else if (a == "--ca-file") tls.ca_file = need(i);
+		else if (a == "--insecure") tls.insecure = true;
 		else if (a == "--no-reconnect") reconnect = false;
 		else if (a == "--station-password") station_pw = need(i);
 		else if (a == "--tx-password") tx_pw = need(i);
-		else if (a == "--port") port = std::atoi(need(i));
+		else if (a == "--port") { port = std::atoi(need(i)); host_port = true; }
 		else if (a == "--call") reg.call = need(i);
 		else if (a == "--lat") { reg.lat = std::atof(need(i)); have_lat = true; }
 		else if (a == "--lon") { reg.lon = std::atof(need(i)); have_lon = true; }
@@ -132,6 +148,7 @@ int main(int argc, char **argv)
 		else { std::fprintf(stderr, "unknown option %s (--help)\n", a.c_str()); return 2; }
 	}
 	if (!have_lat || !have_lon) { std::fprintf(stderr, "--lat and --lon are required\n"); return 2; }
+	if (!server.empty() && host_port) { std::fprintf(stderr, "give either --server or --host/--port, not both\n"); return 2; }
 	if (!antenna.empty()) {
 		const size_t c = antenna.find(',');
 		reg.antenna = atmos::Json::object().set("type", antenna.substr(0, c));
@@ -151,11 +168,13 @@ int main(int argc, char **argv)
 	cl.set_reconnect(reconnect);
 	cl.set_station_password(station_pw);
 	cl.set_tx_password(tx_pw);
+	cl.set_tls(tls);
 	cl.on_event = [&](const atmos::Client::Event &e) { std::fprintf(stderr, "atmos-client: %s: %s\n", reg.call.c_str(), e.message.c_str()); };
 	std::string err;
-	if (server.empty()) server = (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" + std::to_string(port);
+	if (server.empty()) server = "http://" + (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" + std::to_string(port);
 	if (!cl.connect(server, reg, err)) { std::fprintf(stderr, "atmos-client: %s\n", err.c_str()); return 1; }
-	std::fprintf(stderr, "atmos-client: %s registered as id %d, block %d, %.1f kHz%s\n", reg.call.c_str(), cl.id(), cl.block(), cl.centre_khz(),
+	// (a transport warning was already printed by on_event)
+	std::fprintf(stderr, "atmos-client: %s registered as id %d on %s, block %d, %.1f kHz%s\n", reg.call.c_str(), cl.id(), cl.url().c_str(), cl.block(), cl.centre_khz(),
 	             cl.tx_allowed() ? "" : " (RECEIVE ONLY: this server needs --tx-password to transmit)");
 	const long total = duration > 0 ? long(duration * 9600) : -1, tx_start = long(tx_at * 9600);   // --duration 0: until killed
 	FILE *status_out = to_stdout ? stderr : stdout;   // stdout carries the audio then

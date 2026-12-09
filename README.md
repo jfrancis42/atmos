@@ -88,8 +88,9 @@ atmos-radio --call W0AAA --lat 39.74 --lon -104.99 --mode lsb    # Denver
 atmos-radio --call W0BBB --lat 38.83 --lon -104.82 --mode lsb    # Colorado Springs
 ```
 
-Hold the space bar on one and talk; the other hears you through the simulated path. Across a LAN, give
-each radio `--server HOST` (port 8080). Uses: SSB and CW practice without a licence or an antenna, nets
+Hold the space bar on one and talk; the other hears you through the simulated path. On another machine,
+give each radio `--server HOST`: it tries https (443) first, then plain http on 80 and 8080, and warns when
+the link is not encrypted. Uses: SSB and CW practice without a licence or an antenna, nets
 and emergency-communications drills under conditions you choose, and hearing what distance, time of day
 or solar conditions do to a signal. A digital modem on the same server shares the frequency with the
 voice stations.
@@ -297,8 +298,18 @@ cd server && make && cd ../examples && make atmos-client
 ../server/atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2   # or by hand
 ./atmos-client --call W0AAA --lat 39.74 --lon -104.99 --tone 1000 --tx-at 2 --tx-len 3 --duration 8
 ./atmos-client --call K0BBB --lat 39.1 --lon -94.58 --record kc.wav --duration 8 --status
-./atmos-client --server ws://atmos.example.org:8080 ...          # another machine
+./atmos-client --server atmos.example.org ...        # another machine: https, else http (warns)
 ```
+
+**Server addresses and https.** `--server host` tries `https://host` (443), then `http://host` (80), then
+`http://host:8080`; `host:port` tries https then http on that port; `https://...` or `http://...` only that.
+Certificates are checked (chain and host name), and a certificate that fails is an error, never a reason
+to fall back to http; `--ca-file FILE` trusts a private CA, `--insecure` skips the check (with a warning).
+Ending up on plain http to another machine prints a WARNING: the station token and passwords then cross
+the network unencrypted. The server itself speaks plain HTTP: put nginx (or another TLS proxy) in front for
+https. Details and an nginx configuration: `docs/api.md`, "Clients: server addresses, https and the
+fallback to http". Building `atmos-client` (and anything using the client library) needs OpenSSL's headers
+(`libssl-dev`) on Linux; `make NO_TLS=1` builds it without https.
 
 A client is a few lines with `include/atmos/client.hpp` (Linux and Windows; lockstep: answer each 20 ms RX
 block with one TX block), and it **reconnects by itself** after any disconnect: a frequency change, a band
@@ -330,8 +341,8 @@ and register stations; the page and the startup log say so. Switches: `--web-use
 `$ATMOS_WEB_USER`/`$ATMOS_WEB_PASSWORD`, `--web-password-file`), an HTTP Basic login for the page and the
 admin API, which by default also covers reads (`--web-public-reads` to open them); `--web-token`
 (`$ATMOS_WEB_TOKEN`), an admin token for scripts; `--station-password` (`$ATMOS_STATION_PASSWORD`) to
-restrict who can register. It is plain HTTP: passwords and tokens cross the network readable, so put a TLS
-proxy in front before exposing the port beyond a trusted LAN.
+restrict who can register. The server is plain HTTP: passwords and tokens cross the network readable, so
+put a TLS proxy in front before exposing the port beyond a trusted LAN (the clients then use https).
 
 A `Containerfile` in the repository root builds the server into an image (`podman build -t atmos-server
 -f Containerfile .`; `podman run -d -p 8080:8080 -v atmos-state:/state atmos-server`). By default the
@@ -360,7 +371,8 @@ cd examples/nvis-net
   NVIS around 09:00 and closes it around 17:00 local, which is why the default is 10:00.
 - **The listener** is `listen.sh`, a receive-only station (call `N0CALL`, Franktown by default) that plays
   what it hears through PipeWire, PulseAudio or ALSA. It also works on its own against any atmos server:
-  `./listen.sh --host atmos.example.org --port 8080 --lat 39.74 --lon -104.99 --noise business`.
+  `./listen.sh --server atmos.example.org --lat 39.74 --lon -104.99 --noise business` (https first, then
+  plain http with a warning; `--host H --port N` is plain http to exactly that port).
 - **Your own net:** the stations and the script are a text file (`douglas-county.net`: one `STATION|...`
   line per station, then one line per transmission). Pass yours with `--net FILE`.
 - **The voices** are not processed by a radio model: each station's speech goes into the segment
@@ -373,7 +385,7 @@ Packages it needs (Debian/Ubuntu names; Arch and Fedora names are similar):
 
 | Package | For |
 |---|---|
-| `g++`, `make` | building `atmos-server` and `atmos-client` on the first run |
+| `g++`, `make` | building `atmos-server` and `atmos-client` on the first run (`libssl-dev` for https in atmos-client; without it the scripts build it without https, which this demo's local server does not need) |
 | `libcurl4-openssl-dev` | live space weather (optional: without it the server builds with `NO_CURL=1` and uses defaults) |
 | `sox` | preparing the voices; recording with `--record` |
 | `espeak-ng` | the voices, or instead `python3` with `python3-venv` for Piper (`--install-piper`) |
@@ -492,6 +504,14 @@ Still to do before a standalone public release:
 - A frozen public API and versioned releases.
 
 ## Changes
+
+- **Unreleased** — Clients speak **https/wss**: `--server host` tries `https://host` (443), then plain
+  `http://host` (80) and `http://host:8080`, and warns when it ends up on plain http; certificates are
+  checked and a bad one is a hard error (no fallback); `--ca-file`, `--insecure`, `$ATMOS_CA_BUNDLE`.
+  Same rules in atmos-client, the client library (new `include/atmos/net.hpp`: OpenSSL on Linux, link
+  `-lssl -lcrypto`; Schannel on Windows, `-lsecur32 -lcrypt32`; `-DATMOS_NO_TLS` without), atmos-radio
+  and the Python examples. `http://host` now means port 80 (as in a browser), not 8080. nginx
+  configuration in `docs/api.md`. New `tests/client_test.cpp` (address rules and probe order).
 
 - **2.0.1 (2026-12-09)** — Packaging: an **AppImage** of the server and its tools beside the `.deb`
   (`packaging/build-appimage.sh`; subcommands `client`, `proptable`, `nvis-net`, `listen`, `examples`).

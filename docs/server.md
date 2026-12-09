@@ -36,7 +36,9 @@ cd ../examples && make atmos-client
 ./atmos-client --call K0BBB --lat 39.1 --lon -94.58 --record kc.wav --duration 8 --status
 ```
 
-The clients default to `127.0.0.1:8080`; `--server ws://host:8080` (or `host:port`) points them elsewhere.
+The clients default to `http://127.0.0.1:8080`; `--server HOST` points them elsewhere (https on 443 first,
+then plain http on 80 and 8080, with a warning; `host:port`, `https://...`, `http://...` also work: see
+`docs/api.md`, "Clients: server addresses, https and the fallback to http").
 The web page is at `http://localhost:8080/`.
 
 `kc.wav` (9600 Hz, mono, 16-bit) then holds Kansas City's receiver: the band noise, and from 2 s to 5 s
@@ -350,9 +352,10 @@ a pair is about 8× cheaper. Measured on this machine only; the container's core
   direction). A 48 kHz client resamples on its side.
 - **No AGC, no SSB filter, no radio offsets** (frequency offset, clock ppm) — simplex-sim has these as
   per-receiver options; they are not ported yet. There is no ALC either.
-- **No TLS.** All authentication is off by default; the optional login, token and station password cross
-  plain HTTP readable (`docs/api.md`). Put a TLS proxy in front before exposing the port beyond a trusted
-  LAN. The client library speaks `ws://` only.
+- **No TLS in the server.** All authentication is off by default; the optional login, token and station
+  password cross plain HTTP readable (`docs/api.md`). Put a TLS proxy in front before exposing the port
+  beyond a trusted LAN (`docs/api.md`, "TLS in front: nginx"). The clients speak https/wss to such a proxy
+  (certificates checked) and fall back to plain http, with a warning, only when https cannot be reached.
 - **One segment per process.** Several segments = several processes on different ports.
 - **Stations are not persisted** across a server restart (clients register again by themselves).
 - **The propagation model** is the stage-1 parametric approximation; see `docs/propagation.md` for what
@@ -366,6 +369,7 @@ a pair is about 8× cheaper. Measured on this machine only; the container's core
   small HTTP server; `server/web_ui.html` — the web page (turned into `web_ui.inc` by `server/Makefile`).
 - `include/atmos/proto.hpp` — the audio message format; `include/atmos/ws.hpp` — WebSocket framing, SHA-1,
   base64; `include/atmos/client.hpp` — the client library (REST + WebSocket + reconnect, Linux and Windows);
+  `include/atmos/net.hpp` — its transport (sockets, TLS with OpenSSL or Schannel, server addresses);
   `include/atmos/json.hpp` — the small JSON reader/writer they use.
 - `examples/atmos-client.cpp` — a test station (send a tone or a WAV, record a WAV, print status).
 - `examples/python/` — Python examples of the REST API and a station over the WebSocket (stdlib only).

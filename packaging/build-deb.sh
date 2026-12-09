@@ -18,7 +18,7 @@ ver=$(sed -n 's/^#define ATMOS_VERSION "\(.*\)"/\1/p' "$here/include/hfsim/versi
 mkdir -p "$here/dist"
 "$PODMAN" run --rm --platform linux/$DEB_ARCH -e VER="$ver" -e DEB_ARCH="$DEB_ARCH" -e AI_ARCH="$AI_ARCH" -v "$here:/src/atmos" docker.io/library/ubuntu:22.04 bash -euo pipefail -c '
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq build-essential libcurl4-openssl-dev dpkg-dev file >/dev/null
+apt-get update -qq && apt-get install -y -qq build-essential libcurl4-openssl-dev libssl-dev dpkg-dev file >/dev/null
 b=$(mktemp -d); cp -a /src/atmos/. "$b"/; cd "$b"; rm -rf .git dist
 make -s -C server clean >/dev/null 2>&1 || true; rm -f examples/atmos-client examples/proptable
 make -s -C server; make -s -C examples atmos-client proptable
@@ -31,6 +31,8 @@ cp README.md $D/; cp -a docs $D/
 printf "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: atmos\nSource: https://github.com/jfrancis42/atmos\n\nFiles: *\nCopyright: 2026 Jeff Francis, N0GQ\nLicense: GPL-3.0-or-later\n On Debian systems the full licence is in /usr/share/common-licenses/GPL-3.\n\nFiles: include/hfsim/ccir_maps.hpp\nCopyright: none (public domain): CCIR Report 340 and URSI-88 coefficients, as distributed with NTIA/ITS VOACAP\nLicense: public-domain\n" > $D/copyright
 mkdir -p debian && printf "Source: atmos\n" > debian/control
 deps=$(dpkg-shlibdeps -O -e server/atmos-server -e examples/atmos-client -e examples/proptable 2>/dev/null | sed -n "s/^shlibs:Depends=//p")
+# libssl3 was renamed libssl3t64 in Debian 13 / Ubuntu 24.04 (which also Provide libssl3): name both
+deps=$(echo "$deps" | sed -E "s/libssl3 \(([^)]*)\)/libssl3 (\1) | libssl3t64 (\1)/")
 cat > $d/DEBIAN/control <<CTL
 Package: atmos
 Version: $VER

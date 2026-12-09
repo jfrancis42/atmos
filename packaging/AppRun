@@ -6,7 +6,8 @@
 # subcommands, or a symlink to the AppImage named after one of them (ln -s atmos-*.AppImage atmos-client).
 HERE=$(dirname "$(readlink -f "$0")")
 export PATH="$HERE/usr/bin:$PATH"
-# The bundled libcurl looks for certificates where Ubuntu keeps them; point it at this system's bundle.
+# The bundled libcurl (atmos-server's live fetches) and OpenSSL (atmos-client's https) look for certificates
+# where Ubuntu keeps them; point both at this system's bundle (the client library also tries the usual paths).
 if [ -z "${ATMOS_CA_BUNDLE:-}" ]; then
 	for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem \
 		/etc/pki/tls/cacert.pem /etc/ssl/cert.pem; do
