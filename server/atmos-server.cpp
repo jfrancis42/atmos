@@ -27,6 +27,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <algorithm>
 #include <fcntl.h>
 #include <functional>
 #include <map>
@@ -46,6 +47,7 @@
 #include <vector>
 #include "atmos/json.hpp"
 #include "atmos/proto.hpp"
+#include "atmos/ws.hpp"
 #include "hfsim/hfprop.hpp"
 #include "hfsim/hfstream.hpp"
 #include "hfsim/version.hpp"
@@ -57,8 +59,9 @@ using namespace hfsim;
 using namespace hfsim::prop;
 namespace proto = atmos::proto;
 namespace http = atmos::http;
+namespace ws = atmos::ws;
 
-static const char *kVersionString = "atmos-server " ATMOS_VERSION " (flavor 2 stage 2)";
+static const char *kVersionString = "atmos-server " ATMOS_VERSION;
 static std::atomic<bool> g_stop{false};
 
 // ---------------------------------------------------------------------------------------------------
@@ -98,8 +101,8 @@ static double wall_utc() { return std::chrono::duration<double>(std::chrono::sys
 // configuration
 // ---------------------------------------------------------------------------------------------------
 struct Config {
-	std::string bind = "127.0.0.1";
-	int port = proto::kDefaultPort;
+	std::string bind = "0.0.0.0";      // ONE listener: page, REST API and the stations' audio WebSockets
+	int port = proto::kDefaultPort;    // 8080
 	double khz = 14300;
 	bool start_now = true;
 	double start_utc = 0;
@@ -124,10 +127,12 @@ struct Config {
 	double idle_timeout_s = 30;        // a client that sends nothing for this long is dropped
 	int bench = 0;                     // > 0: CPU benchmark with this many stations, then exit
 	double bench_s = 10;
-	bool web = true;                   // the web page + JSON API (web_* below)
-	std::string web_bind = "0.0.0.0";  // all interfaces, by request: the page is meant to be reached from the LAN
-	int web_port = 8080;
-	std::string web_token;             // non-empty: every POST needs "Authorization: Bearer <token>"
+	bool web = true;                   // the web page + admin API (false: only the station endpoints)
+	std::string web_token;             // admin bearer token (changes; and reads when a login is set)
+	std::string web_user, web_password;// HTTP Basic login for the page and the admin API
+	bool web_public_reads = false;     // with a login: the page and GET /api/state stay open
+	std::string station_password;      // non-empty: POST /api/stations needs X-Atmos-Station-Password
+	double station_grace_s = 30;       // a station whose audio WebSocket stays closed this long is removed
 };
 
 // What the web page can change while the server runs (the CLI sets the starting values). Space weather and
@@ -161,21 +166,47 @@ static double fs() { return double(proto::kRate); }
 // ---------------------------------------------------------------------------------------------------
 // a client connection
 // ---------------------------------------------------------------------------------------------------
+static long now_ms() { return long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
+
+// One registered station. It is created by POST /api/stations (web thread), published in Shared::registry,
+// and lives until it is removed (DELETE, its audio WebSocket staying closed past the grace period, or a band
+// restart). Its audio connection comes and goes: the I/O thread attaches and detaches the socket.
 struct Client {
-	int fd = -1;
-	std::string peer;
 	int id = -1;
-	// set once by the I/O thread at registration, read-only afterwards
-	std::string call;
+	std::string token;                  // the station's session token (X-Atmos-Station-Token, ws ?token=)
+	std::string call;                   // fixed for the life of the registration
+	// the station's settings: written by the web thread before the station is published, then mixer-only;
+	// a PATCH goes through `want_*` and the mixer copies it at its next tick
 	Station st;
 	bool ptt_only = false;
 	bool interference = true;
-	std::atomic<bool> registered{false};
-	std::atomic<bool> dead{false};
+	std::atomic<bool> dead{false};      // removed
+	std::mutex why_mu;
 	std::string why_dead;
+	void remove(const std::string &why) { std::lock_guard<std::mutex> lk(why_mu); if (!dead) { why_dead = why; dead = true; } }
+	std::string why() { std::lock_guard<std::mutex> lk(why_mu); return why_dead; }
+
+	// PATCH: desired settings (web thread, under upd_mu); upd_pending tells the mixer to take them
+	std::mutex upd_mu;
+	bool upd_pending = false;
+	Station want_st;
+	bool want_ptt_only = false, want_interference = true;
+
+	// the audio WebSocket. The I/O thread attaches and detaches the socket and is the only one that closes it;
+	// the mixer queues frames. All under out_mu.
+	std::mutex out_mu;
+	int fd = -1;
+	std::string peer;
+	std::string out;
+	size_t out_off = 0;
+	bool closing = false;               // we sent a Close: drain until the client answers or 2 s pass
+	long closing_since_ms = 0;
+	std::string drop_req;               // the I/O thread must drop the connection (send failed, too slow)
+	std::atomic<bool> connected{false};
+	std::atomic<long> disconnected_ms{0};   // when the audio connection went away (or the registration time)
+	ws::Parser parser{true};            // I/O thread only
 	std::atomic<long> last_heard_ms{0};
-	std::atomic<bool> want_status{false};
-	proto::Parser parser;               // I/O thread only
+	long last_ping_ms = 0;              // I/O thread only
 
 	// TX audio received, waiting for the mixer (I/O thread writes, mixer reads)
 	std::mutex tx_mu;
@@ -185,13 +216,8 @@ struct Client {
 	std::atomic<long> overruns{0};
 	bool overrun_flag = false;
 
-	// bytes waiting to be sent (both threads queue; whoever holds out_mu flushes)
-	std::mutex out_mu;
-	std::vector<uint8_t> out;
-	size_t out_off = 0;
-
 	// mixer thread only
-	bool joined = false;
+	bool joined = false, was_connected = false;
 	bool keyed = false;
 	long last_keyed_tick = -1;
 	long hang = 0;
@@ -206,45 +232,44 @@ struct Client {
 	double next_status_real = 0;
 	std::vector<float> noise_out;
 
-	~Client() { if (fd >= 0) ::close(fd); }
-
-	std::mutex why_mu;
-	void kill(const std::string &why) { std::lock_guard<std::mutex> lk(why_mu); if (!dead) { why_dead = why; dead = true; } }
-	std::string why() { std::lock_guard<std::mutex> lk(why_mu); return why_dead; }
-
-	// append bytes and try to send; never blocks
-	void send(const std::vector<uint8_t> &b, size_t cap)
+	// Queue one WebSocket frame and try to send it; never blocks. False if there is no usable connection.
+	bool send_raw(const std::string &frame, size_t cap)
 	{
 		std::lock_guard<std::mutex> lk(out_mu);
-		if (dead) return;
-		if (out.size() - out_off + b.size() > cap) { kill("too slow (send buffer full)"); return; }
-		out.insert(out.end(), b.begin(), b.end());
+		if (fd < 0 || closing || !drop_req.empty()) return false;
+		if (out.size() - out_off + frame.size() > cap) { drop_req = "too slow (send buffer full)"; return false; }
+		out += frame;
 		flush_locked();
+		return true;
 	}
-	void flush() { std::lock_guard<std::mutex> lk(out_mu); flush_locked(); }
+	bool send_text(const Json &j) { std::string f; ws::encode(f, ws::Text, j.dump()); return send_raw(f, 1u << 22); }
 	void flush_locked()
 	{
-		while (out_off < out.size() && !dead) {
+		while (fd >= 0 && out_off < out.size() && drop_req.empty()) {
 			const ssize_t w = ::send(fd, out.data() + out_off, out.size() - out_off, MSG_NOSIGNAL | MSG_DONTWAIT);
 			if (w > 0) { out_off += size_t(w); continue; }
 			if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
 			if (w < 0 && errno == EINTR) continue;
-			kill(std::string("send: ") + std::strerror(errno));
+			drop_req = std::string("send: ") + std::strerror(errno);
 			break;
 		}
 		if (out_off == out.size()) { out.clear(); out_off = 0; }
-		else if (out_off > 65536) { out.erase(out.begin(), out.begin() + long(out_off)); out_off = 0; }
+		else if (out_off > 65536) { out.erase(0, out_off); out_off = 0; }
 	}
-	void send_error(const std::string &msg)
+	bool pending_out() { std::lock_guard<std::mutex> lk(out_mu); return fd >= 0 && out_off < out.size(); }
+	// Start the closing handshake from any thread: an optional JSON event saying why, then a Close frame.
+	void begin_close(uint16_t code, const std::string &reason, const Json &event = Json())
 	{
-		std::vector<uint8_t> b;
-		proto::frame(b, proto::ERROR, Json::object().set("error", msg).dump());
-		send(b, 1u << 22);
+		std::lock_guard<std::mutex> lk(out_mu);
+		if (fd < 0 || closing) return;
+		if (!event.is_null()) ws::encode(out, ws::Text, event.dump());
+		ws::encode_close(out, code, reason);
+		closing = true;
+		closing_since_ms = now_ms();
+		flush_locked();
 	}
 };
 using ClientP = std::shared_ptr<Client>;
-
-static long now_ms() { return long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 
 // ---------------------------------------------------------------------------------------------------
 // shared state between the I/O thread, the space-weather thread and the mixer
@@ -257,8 +282,9 @@ struct SnapStation {
 	double lat = 0, lon = 0, tx_w = 0, noise_dbm = 0;
 	NoiseFloor::Env noise = NoiseFloor::Residential;
 	Antenna ant;
-	bool keyed = false;
+	bool keyed = false, connected = false;
 	double since_tx_s = -1;             // real seconds since it last transmitted, -1 = never
+	long underruns = 0, overruns = 0, clipped = 0;
 };
 struct SnapPair {
 	int tx = 0, rx = 0, taps = 0;
@@ -269,15 +295,50 @@ struct SnapPair {
 struct Snapshot {
 	long tick = 0;
 	double sim_t = 0, compress = 1, load = 0;
+	double wall = 0;                    // wall-clock UTC when it was taken
+	double khz = 0;
 	long late = 0;
 	std::vector<SnapStation> st;
 	std::vector<SnapPair> pairs;
 };
 
+// --state FILE: what the web page / API changed, saved (atomic write) and restored at startup. Three groups,
+// each written whole when anything in it changes through the API, each restored whole over the command line:
+//   "frequency"   {"centre_khz": 7200}
+//   "propagation" {"wx_source", "sfi", "kp", "ssn" (null = not given), "foF2", "foE", "hmF2", "foEs", "muf3000"
+//                  (null = model), "sporadic_e", "es_seed"}
+//   "clock"       {"live": true}  or  {"sim_t", "wall_t", "compress"}: the simulated clock keeps running while
+//                  the server is down, as if it had never stopped
+struct StateFile {
+	std::string path;                   // empty: nothing persists
+	std::mutex mu;
+	Json doc = Json::object();
+	std::string error;                  // the last write error, if any
+	void put(const std::string &group, const Json &v)
+	{
+		if (path.empty()) return;
+		std::lock_guard<std::mutex> lk(mu);
+		doc.set("format", 1).set("saved_by", ATMOS_VERSION).set("saved_utc", utc_string(wall_utc())).set(group, v);
+		if (atmos::swpc::write_file_atomic(path, doc.dump() + "\n")) { error.clear(); return; }
+		error = "cannot write " + path + ": " + std::strerror(errno);
+		logf("state: %s", error.c_str());
+	}
+};
+
 struct Shared {
+	StateFile state;
 	std::mutex reg_mu;
 	std::vector<ClientP> registry;      // registered stations (the mixer removes dead ones)
 	int next_id = 1;
+	std::atomic<double> centre_khz{14300};   // written by the mixer under reg_mu at a band restart
+
+	// band restart requests (web -> mixer): fields under restart_mu, then ++restart_req; the mixer drops
+	// every station (telling each why), rebuilds the band at restart_khz and sets restart_done
+	std::mutex restart_mu;
+	double restart_khz = 0;
+	std::string restart_reason;         // "frequency_change" | "restart"
+	std::atomic<long> restart_req{0}, restart_done{0};
+	std::atomic<int> restart_dropped{0};
 
 	// propagation drivers: derived from `set` and the last SWPC load by apply_settings_locked()
 	std::mutex drv_mu;                  // guards everything down to wx_cv
@@ -304,6 +365,14 @@ struct Shared {
 	// mixer -> web
 	std::mutex snap_mu;
 	Snapshot snap;
+
+	// audio WebSockets handed over by the HTTP thread after the handshake (web -> I/O thread), with a pipe
+	// to wake the I/O thread's poll()
+	struct Attach { int fd; ClientP c; std::string leftover, peer; };
+	std::mutex att_mu;
+	std::vector<Attach> attach_q;
+	int wake[2] = {-1, -1};
+	void wake_io() { if (wake[1] >= 0) { const char b = 1; (void)!::write(wake[1], &b, 1); } }
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -346,127 +415,193 @@ static bool parse_antenna(const Json &j, Antenna &a, std::string &err)
 	return true;
 }
 
-// Validate a HELLO and fill the client. On error returns false with the message to send.
-static bool do_hello(Client &c, const std::string &body, const Config &cfg, Shared &sh, std::string &err)
-{
-	Json j;
-	try { j = Json::parse(body); } catch (const std::exception &e) { err = std::string("HELLO is not JSON: ") + e.what(); return false; }
-	if (!j.is_obj()) { err = "HELLO must be a JSON object"; return false; }
-	if (int(j["proto"].number_or(1)) != proto::kVersion) { err = "unsupported protocol version"; return false; }
-	if (j.has("rate") && int(j["rate"].number_or(0)) != proto::kRate) { err = "only 9600 Hz audio is supported in protocol v1"; return false; }
-	std::string call = j["call"].string_or("");
-	if (call.empty() || call.size() > 16) { err = "call must be 1-16 characters"; return false; }
-	for (char &ch : call) { if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '/' && ch != '-') { err = "call has an invalid character"; return false; } ch = char(std::toupper(static_cast<unsigned char>(ch))); }
-	if (!j["lat"].is_num() || !j["lon"].is_num()) { err = "lat and lon are required (numbers, degrees)"; return false; }
+// The station fields of POST /api/stations (all required ones) and PATCH /api/stations/{id} (partial: only
+// what is present changes). On error returns false with the message.
+struct StationFields {
+	std::string call;
 	Station st;
-	st.name = call;
-	st.lat = j["lat"].num; st.lon = j["lon"].num;
-	if (st.lat < -90 || st.lat > 90 || st.lon < -180 || st.lon > 180) { err = "lat/lon out of range"; return false; }
-	if (!parse_noise(j["noise"].string_or("residential"), st.noise)) { err = "noise must be business|residential|rural|quiet"; return false; }
-	if (!parse_antenna(j["antenna"], st.ant, err)) return false;
-	st.tx_w = j["tx_w"].number_or(100);
-	if (!(st.tx_w > 0 && st.tx_w <= 10000)) { err = "tx_w must be in (0, 10000] W"; return false; }
-	const std::string keying = j["keying"].string_or("vox");
-	if (keying != "vox" && keying != "ptt") { err = "keying must be vox or ptt"; return false; }
-
-	std::lock_guard<std::mutex> lk(sh.reg_mu);
-	int live = 0;
-	for (auto &r : sh.registry) if (!r->dead) {
-		live++;
-		if (r->call == call) { err = "call sign " + call + " is already on the frequency"; return false; }
+	bool ptt_only = false, interference = true;
+};
+static bool parse_station(const Json &j, StationFields &f, bool partial, std::string &err)
+{
+	if (!j.is_obj()) { err = "body must be a JSON object"; return false; }
+	static const char *known[] = {"call", "lat", "lon", "noise", "antenna", "tx_w", "keying", "interference", "rate", "proto"};
+	for (auto &kv : j.obj) {
+		bool ok = false;
+		for (auto *k : known) ok = ok || kv.first == k;
+		if (!ok) { err = "unknown field '" + kv.first + "'"; return false; }
 	}
-	if (live >= cfg.max_stations) { err = "server full (" + std::to_string(cfg.max_stations) + " stations)"; return false; }
-	c.call = call;
-	c.st = st;
-	c.ptt_only = keying == "ptt";
-	c.interference = j["interference"].bool_or(true) && cfg.interference;
-	c.id = sh.next_id++;
+	if (j.has("rate") && int(j["rate"].number_or(0)) != proto::kRate) { err = "rate: only 9600 Hz audio is supported"; return false; }
+	if (j.has("proto") && int(j["proto"].number_or(0)) != proto::kVersion) { err = "proto: this server speaks protocol 2"; return false; }
+	if (!partial || j.has("call")) {
+		if (partial) { err = "call cannot be changed: delete the station and register again"; return false; }
+		std::string call = j["call"].string_or("");
+		if (call.empty() || call.size() > 16) { err = "call must be 1-16 characters"; return false; }
+		for (char &ch : call) {
+			if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '/' && ch != '-') { err = "call has an invalid character (A-Z 0-9 / -)"; return false; }
+			ch = char(std::toupper(static_cast<unsigned char>(ch)));
+		}
+		f.call = call;
+		f.st.name = call;
+	}
+	if (!partial || j.has("lat") || j.has("lon")) {
+		if (!j["lat"].is_num() || !j["lon"].is_num()) { err = "lat and lon are required together (numbers, degrees)"; return false; }
+		f.st.lat = j["lat"].num; f.st.lon = j["lon"].num;
+		if (f.st.lat < -90 || f.st.lat > 90 || f.st.lon < -180 || f.st.lon > 180) { err = "lat/lon out of range"; return false; }
+	}
+	if (!partial || j.has("noise"))
+		if (!parse_noise(j["noise"].string_or(partial ? "" : "residential"), f.st.noise)) { err = "noise must be business|residential|rural|quiet"; return false; }
+	if (j.has("antenna")) { if (!parse_antenna(j["antenna"], f.st.ant, err)) return false; }
+	if (!partial || j.has("tx_w")) {
+		if (j.has("tx_w") && !j["tx_w"].is_num()) { err = "tx_w must be a number"; return false; }
+		f.st.tx_w = j["tx_w"].number_or(100);
+		if (!(f.st.tx_w > 0 && f.st.tx_w <= 10000)) { err = "tx_w must be in (0, 10000] W"; return false; }
+	}
+	if (!partial || j.has("keying")) {
+		const std::string keying = j["keying"].string_or(partial ? "" : "vox");
+		if (keying != "vox" && keying != "ptt") { err = "keying must be vox or ptt"; return false; }
+		f.ptt_only = keying == "ptt";
+	}
+	if (!partial || j.has("interference")) {
+		if (j.has("interference") && j["interference"].type != Json::Bool) { err = "interference must be true or false"; return false; }
+		f.interference = j["interference"].bool_or(true);
+	}
 	return true;
 }
 
-// ---------------------------------------------------------------------------------------------------
-// the I/O thread: accept, read frames, answer control messages, queue TX audio
-// ---------------------------------------------------------------------------------------------------
-static void io_thread(int lfd, const Config &cfg, Shared &sh)
+static std::string random_token()
 {
-	std::vector<ClientP> conns;
-	const size_t max_q = size_t(cfg.block) * 10;        // TX audio more than 10 blocks ahead is dropped
+	std::random_device rd;
+	std::string t;
+	char b[9];
+	for (int i = 0; i < 4; i++) { std::snprintf(b, sizeof b, "%08x", unsigned(rd())); t += b; }
+	return t;   // 128 bits, hex
+}
+
+static bool ct_equal(const std::string &a, const std::string &b)
+{
+	unsigned char d = a.size() == b.size() ? 0 : 1;
+	const size_t n = std::max(a.size(), b.size());
+	for (size_t i = 0; i < n; i++) d |= static_cast<unsigned char>((i < a.size() ? a[i] : 0) ^ (i < b.size() ? b[i] : 0));
+	return d == 0;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// the I/O thread: the stations' audio WebSockets (the HTTP thread hands each over after the handshake).
+// Reads binary audio into each station's TX queue, answers pings, runs the closing handshake, drops
+// connections that misbehave or fall behind. Never blocks on a client.
+// ---------------------------------------------------------------------------------------------------
+static Json welcome_event(const Client &c, const Config &cfg, const Shared &sh)
+{
+	return Json::object().set("type", "welcome").set("proto", proto::kVersion).set("server", kVersionString).set("id", c.id).set("call", c.call)
+	    .set("rate", proto::kRate).set("block", cfg.block).set("centre_khz", sh.centre_khz.load()).set("noise_dbfs", cfg.noise_dbfs)
+	    .set("tx_ref_rms", cfg.tx_ref_rms).set("keying", c.ptt_only ? "ptt" : "vox").set("vox_threshold", cfg.vox_threshold)
+	    .set("interference", c.interference && cfg.interference).set("fading", cfg.fading).set("max_stations", cfg.max_stations);
+}
+
+static void detach(Client &c, const std::string &why)
+{
+	{
+		std::lock_guard<std::mutex> lk(c.out_mu);
+		if (c.fd < 0) return;
+		::close(c.fd);
+		c.fd = -1;
+		c.out.clear(); c.out_off = 0;
+		c.closing = false;
+		c.drop_req.clear();
+	}
+	c.connected = false;
+	c.disconnected_ms = now_ms();
+	logf("station %d %s: audio disconnected (%s)", c.id, c.call.c_str(), why.c_str());
+}
+
+static void io_thread(const Config &cfg, Shared &sh)
+{
+	std::vector<ClientP> conns;                          // stations with a socket attached
+	const size_t max_q = size_t(cfg.block) * 10;         // TX audio more than 10 blocks ahead is dropped
 	const size_t out_cap = size_t(proto::kRate) * 2 * 5; // 5 s of RX audio unsent => the client is too slow
 	std::vector<pollfd> pfd;
-	std::vector<uint8_t> payload;
 	std::vector<int16_t> samples;
+	auto raw_close = [](int fd, uint16_t code, const std::string &why) {
+		std::string f; ws::encode_close(f, code, why);
+		(void)!::send(fd, f.data(), f.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+	};
 	while (!g_stop) {
-		// drop dead connections (the mixer drops them from the registry)
+		const long now = now_ms();
+		// new audio connections
+		std::vector<Shared::Attach> q;
+		{ std::lock_guard<std::mutex> lk(sh.att_mu); q.swap(sh.attach_q); }
+		for (auto &a : q) {
+			Client &c = *a.c;
+			if (c.dead) { raw_close(a.fd, ws::kStationRemoved, "station removed"); ::close(a.fd); continue; }
+			int old;
+			{ std::lock_guard<std::mutex> lk(c.out_mu); old = c.fd; }
+			if (old >= 0) { raw_close(old, ws::kReplaced, "replaced by a newer connection"); detach(c, "replaced by a newer connection"); }
+			{
+				std::lock_guard<std::mutex> lk(c.out_mu);
+				c.fd = a.fd; c.peer = a.peer; c.out.clear(); c.out_off = 0; c.closing = false; c.drop_req.clear();
+			}
+			{ std::lock_guard<std::mutex> lk(c.tx_mu); c.txq.clear(); c.txptt.clear(); c.sent_audio = false; }
+			c.parser.reset();
+			c.last_heard_ms = now; c.last_ping_ms = now;
+			c.connected = true;
+			if (std::find(conns.begin(), conns.end(), a.c) == conns.end()) conns.push_back(a.c);
+			c.send_text(welcome_event(c, cfg, sh));
+			if (!a.leftover.empty()) c.parser.feed(a.leftover.data(), a.leftover.size());
+			logf("station %d %s: audio connected from %s", c.id, c.call.c_str(), a.peer.c_str());
+		}
+		// housekeeping
 		for (size_t i = 0; i < conns.size();) {
 			Client &c = *conns[i];
-			if (!c.dead && cfg.idle_timeout_s > 0 && now_ms() - c.last_heard_ms > long(cfg.idle_timeout_s * 1000)) c.kill("idle timeout");
-			if (c.dead) {
-				if (!c.registered) logf("connection %s closed: %s", c.peer.c_str(), c.why().c_str());
-				conns.erase(conns.begin() + long(i));
-			} else i++;
-		}
-		pfd.assign(1, pollfd{lfd, POLLIN, 0});
-		for (auto &c : conns) pfd.push_back(pollfd{c->fd, POLLIN, 0});
-		const int pr = ::poll(pfd.data(), nfds_t(pfd.size()), 200);
-		if (pr < 0) { if (errno == EINTR) continue; logf("poll: %s", std::strerror(errno)); break; }
-		if (pfd[0].revents & POLLIN) {
-			sockaddr_storage ss{}; socklen_t sl = sizeof ss;
-			const int fd = ::accept(lfd, reinterpret_cast<sockaddr *>(&ss), &sl);
-			if (fd >= 0 && conns.size() >= size_t(4 * cfg.max_stations + 8)) { ::close(fd); logf("refused a connection: too many open connections"); }
-			else if (fd >= 0) {
-				auto c = std::make_shared<Client>();
-				c->fd = fd;
-				char host[INET6_ADDRSTRLEN] = "?"; int port = 0;
-				if (ss.ss_family == AF_INET) { auto *a = reinterpret_cast<sockaddr_in *>(&ss); inet_ntop(AF_INET, &a->sin_addr, host, sizeof host); port = ntohs(a->sin_port); }
-				else if (ss.ss_family == AF_INET6) { auto *a = reinterpret_cast<sockaddr_in6 *>(&ss); inet_ntop(AF_INET6, &a->sin6_addr, host, sizeof host); port = ntohs(a->sin6_port); }
-				c->peer = std::string(host) + ":" + std::to_string(port);
-				int one = 1; ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-				::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
-				c->last_heard_ms = now_ms();
-				conns.push_back(c);
+			int fd; bool closing; long since; std::string drop;
+			{ std::lock_guard<std::mutex> lk(c.out_mu); fd = c.fd; closing = c.closing; since = c.closing_since_ms; drop = c.drop_req; }
+			if (fd < 0) { conns.erase(conns.begin() + long(i)); continue; }
+			if (!drop.empty()) {
+				if (drop.compare(0, 8, "too slow") == 0) raw_close(fd, ws::kTooSlow, "too slow");
+				detach(c, drop); conns.erase(conns.begin() + long(i)); continue;
 			}
+			if (closing && now - since > 2000) { detach(c, "closing handshake timed out"); conns.erase(conns.begin() + long(i)); continue; }
+			if (!closing && c.dead) c.begin_close(ws::kStationRemoved, "station removed", Json::object().set("type", "closing").set("code", int(ws::kStationRemoved))
+			                                                                                    .set("reason", "station_removed").set("message", c.why()));
+			else if (!closing && cfg.idle_timeout_s > 0 && now - c.last_heard_ms > long(cfg.idle_timeout_s * 1000)) c.begin_close(ws::kIdle, "idle timeout");
+			else if (!closing && now - c.last_ping_ms > 10000) {   // keep-alive (NATs, proxies); the client's pong counts as heard
+				std::string f; ws::encode(f, ws::Ping, "atmos", 5);
+				c.send_raw(f, out_cap); c.last_ping_ms = now;
+			}
+			i++;
 		}
+		pfd.assign(1, pollfd{sh.wake[0], POLLIN, 0});
+		for (auto &cp : conns) {
+			int fd; bool out;
+			{ std::lock_guard<std::mutex> lk(cp->out_mu); fd = cp->fd; out = cp->out_off < cp->out.size(); }
+			pfd.push_back(pollfd{fd, short(POLLIN | (out ? POLLOUT : 0)), 0});
+		}
+		const int pr = ::poll(pfd.data(), nfds_t(pfd.size()), 100);
+		if (pr < 0) { if (errno == EINTR) continue; logf("poll: %s", std::strerror(errno)); break; }
+		if (pfd[0].revents & POLLIN) { char b[64]; while (::read(sh.wake[0], b, sizeof b) > 0) {} }
 		for (size_t k = 1; k < pfd.size(); k++) {
-			if (!(pfd[k].revents & (POLLIN | POLLHUP | POLLERR))) continue;
-			Client &c = *conns[k - 1];
+			const short re = pfd[k].revents;
+			if (!re) continue;
+			ClientP cp = conns[k - 1];
+			Client &c = *cp;
+			if (re & POLLOUT) { std::lock_guard<std::mutex> lk(c.out_mu); c.flush_locked(); }
+			if (!(re & (POLLIN | POLLHUP | POLLERR))) continue;
 			uint8_t buf[65536];
-			const ssize_t r = ::recv(c.fd, buf, sizeof buf, MSG_DONTWAIT);
-			if (r == 0) { c.kill("disconnected"); continue; }
-			if (r < 0) { if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) c.kill(std::string("recv: ") + std::strerror(errno)); continue; }
+			const ssize_t r = ::recv(pfd[k].fd, buf, sizeof buf, MSG_DONTWAIT);
+			if (r == 0) { detach(c, "the client closed the connection"); continue; }
+			if (r < 0) { if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) detach(c, std::string("recv: ") + std::strerror(errno)); continue; }
 			c.last_heard_ms = now_ms();
 			c.parser.feed(buf, size_t(r));
-			proto::MsgType t;
-			while (!c.dead && c.parser.next(t, payload)) {
-				if (!c.registered && t != proto::HELLO && t != proto::PING && t != proto::BYE) { c.send_error("send HELLO first"); c.kill("no HELLO"); break; }
-				switch (t) {
-					case proto::HELLO: {
-						if (c.registered) { c.send_error("already registered"); break; }
-						std::string err;
-						if (!do_hello(c, std::string(payload.begin(), payload.end()), cfg, sh, err)) {
-							logf("rejected %s: %s", c.peer.c_str(), err.c_str());
-							c.send_error(err); c.kill("rejected: " + err);
-							break;
-						}
-						Json w = Json::object();
-						w.set("proto", int(proto::kVersion)).set("server", kVersionString).set("id", c.id).set("call", c.call)
-						 .set("rate", proto::kRate).set("block", cfg.block).set("centre_khz", cfg.khz)
-						 .set("noise_dbfs", cfg.noise_dbfs).set("tx_ref_rms", cfg.tx_ref_rms)
-						 .set("keying", c.ptt_only ? "ptt" : "vox").set("vox_threshold", cfg.vox_threshold)
-						 .set("interference", c.interference).set("fading", cfg.fading).set("max_stations", cfg.max_stations);
-						std::vector<uint8_t> b; proto::frame(b, proto::WELCOME, w.dump());
-						c.send(b, out_cap);
-						{
-							std::lock_guard<std::mutex> lk(sh.reg_mu);
-							c.registered = true;
-							sh.registry.push_back(conns[k - 1]);
-						}
-						logf("station %d %s registered from %s: %.4f,%.4f noise %s, %.0f W, %s keying%s", c.id, c.call.c_str(), c.peer.c_str(),
-						     c.st.lat, c.st.lon, noise_name(c.st.noise), c.st.tx_w, c.ptt_only ? "ptt" : "vox", c.interference ? "" : ", no site interference");
-						break;
-					}
-					case proto::AUDIO: {
+			uint8_t op; std::string payload;
+			bool gone = false;
+			while (!gone && c.parser.next(op, payload)) {
+				bool closing;
+				{ std::lock_guard<std::mutex> lk(c.out_mu); closing = c.closing; }
+				switch (op) {
+					case ws::Binary: {
+						if (closing) break;
 						uint64_t seq; uint32_t flags;
-						if (!proto::parse_audio(payload, seq, flags, samples)) { c.send_error("malformed AUDIO frame"); c.kill("malformed AUDIO"); break; }
+						if (!proto::parse_audio(payload, seq, flags, samples)) { c.begin_close(ws::kPolicy, "malformed audio message"); break; }
 						std::lock_guard<std::mutex> lk(c.tx_mu);
 						c.sent_audio = true;
 						const uint8_t ptt = (flags & proto::kFlagPtt) ? 1 : 0;
@@ -480,14 +615,35 @@ static void io_thread(int lfd, const Config &cfg, Shared &sh)
 						}
 						break;
 					}
-					case proto::PING: { std::vector<uint8_t> b; proto::frame(b, proto::PONG, payload.data(), payload.size()); c.send(b, out_cap); break; }
-					case proto::STATUS_REQ: c.want_status = true; break;
-					case proto::BYE: c.kill("said BYE"); break;
-					default: break;   // PONG, unknown types: ignored (forward compatible)
+					case ws::Text: break;   // the client sends no control over the audio socket (REST does that): ignored
+					case ws::Ping: { std::string f; ws::encode(f, ws::Pong, payload); c.send_raw(f, out_cap); break; }
+					case ws::Pong: break;
+					case ws::Close: {
+						uint16_t code; std::string why;
+						ws::decode_close(payload, code, why);
+						if (!closing) {   // the client started it: answer, then close
+							std::string f; ws::encode_close(f, code == ws::kNoStatus ? uint16_t(ws::kNormal) : code, "");
+							{ std::lock_guard<std::mutex> lk(c.out_mu); if (c.fd >= 0) (void)!::send(c.fd, f.data(), f.size(), MSG_NOSIGNAL | MSG_DONTWAIT); }
+						}
+						detach(c, "closed by the client (" + std::to_string(code) + (why.empty() ? "" : " " + why) + ")");
+						gone = true;
+						break;
+					}
+					default: break;
 				}
 			}
-			if (!c.parser.error.empty() && !c.dead) { c.send_error("protocol error: " + c.parser.error); c.kill("protocol error: " + c.parser.error); }
+			if (!gone && c.parser.error_code) {
+				int fd; { std::lock_guard<std::mutex> lk(c.out_mu); fd = c.fd; }
+				if (fd >= 0) raw_close(fd, c.parser.error_code, c.parser.error);
+				detach(c, "protocol error: " + c.parser.error);
+			}
 		}
+	}
+	// shutting down: tell everyone, then close
+	for (auto &cp : conns) {
+		int fd; { std::lock_guard<std::mutex> lk(cp->out_mu); fd = cp->fd; }
+		if (fd >= 0) raw_close(fd, ws::kGoingAway, "server shutting down");
+		detach(*cp, "server shutting down");
 	}
 }
 
@@ -686,10 +842,75 @@ struct Mixer {
 		logf("clock: simulated UTC %s, x%g real time", utc_string(anchor_sim).c_str(), compress);
 	}
 
+	// A band restart, from the web page or the API. Runs at the start of a tick on the mixer thread, so no DSP
+	// is in flight. Every pair and noise generator is discarded and the model rebuilt at the new centre.
+	//  - frequency change: registrations stay (ids, settings); every audio WebSocket is closed with 4001
+	//    after a "closing" event giving the new centre; clients read it again and reconnect;
+	//  - restart: every registration is removed; the WebSockets close with 4002; clients register again.
+	long restart_seen = 0;
+	void apply_restart()
+	{
+		const long req = sh.restart_req.load();
+		if (req == restart_seen) return;
+		restart_seen = req;
+		double khz; std::string reason;
+		{ std::lock_guard<std::mutex> lk(sh.restart_mu); khz = sh.restart_khz; reason = sh.restart_reason; }
+		const bool freq = reason == "frequency_change";
+		const double old = model.f_khz;
+		std::vector<ClientP> all;
+		{
+			std::lock_guard<std::mutex> lk(sh.reg_mu);
+			all = sh.registry;
+			if (!freq) sh.registry.clear();
+			sh.centre_khz = khz;
+		}
+		char msg[256];
+		if (freq) std::snprintf(msg, sizeof msg, "the frequency changed from %.1f to %.1f kHz: reconnect (your registration is kept)", old, khz);
+		else std::snprintf(msg, sizeof msg, "band restart on %.1f kHz: every registration was dropped; register again", khz);
+		const uint16_t code = freq ? ws::kFrequencyChanged : ws::kBandRestart;
+		const Json ev = Json::object().set("type", "closing").set("code", int(code)).set("reason", reason).set("message", msg)
+		                    .set("centre_khz", khz).set("previous_khz", old).set("reconnect", true);
+		int n = 0;
+		for (auto &c : all) {
+			if (c->dead) continue;
+			if (c->connected) n++;
+			c->begin_close(code, freq ? "frequency changed" : "band restart", ev);
+			if (!freq) c->remove("band restart");
+			c->joined = false;
+		}
+		st.clear();
+		pairs.clear();
+		model = Model(khz, model.drv);
+		sh.restart_dropped = n;
+		force_snap = true;
+		logf("band restart (%s): %.1f -> %.1f kHz, %d audio connection%s closed%s", reason.c_str(), old, khz, n, n == 1 ? "" : "s",
+		     freq ? ", registrations kept" : ", every registration removed");
+	}
+
+	// PATCH /api/stations/{id}: take the new settings at the start of a tick, recompute its paths and noise
+	void apply_updates()
+	{
+		for (auto &kv : st) {
+			Client &c = *kv.second;
+			{
+				std::lock_guard<std::mutex> lk(c.upd_mu);
+				if (!c.upd_pending) continue;
+				c.upd_pending = false;
+				c.st = c.want_st; c.ptt_only = c.want_ptt_only; c.interference = c.want_interference && cfg.interference;
+			}
+			for (auto &p : pairs) if (p.first.first == c.id || p.first.second == c.id) p.second.t_computed = -1e18;
+			c.noise.reset();          // site interference or category may have changed: rebuild it
+			build_noise(c);
+			logf("station %d %s: settings changed (%.4f,%.4f, %s, %.0f W, %s keying)", c.id, c.call.c_str(), c.st.lat, c.st.lon,
+			     noise_name(c.st.noise), c.st.tx_w, c.ptt_only ? "ptt" : "vox");
+		}
+	}
+
 	void publish_snapshot()
 	{
 		Snapshot s;
 		s.tick = tick; s.sim_t = sim_t; s.compress = compress; s.load = load; s.late = late;
+		s.wall = wall_utc(); s.khz = model.f_khz;
 		const double tick_s = cfg.block / fs();
 		for (auto &kv : st) {
 			const Client &c = *kv.second;
@@ -698,6 +919,7 @@ struct Mixer {
 			e.lat = c.st.lat; e.lon = c.st.lon; e.tx_w = c.st.tx_w; e.noise_dbm = c.nb.total_dbm;
 			e.noise = c.st.noise; e.ant = c.st.ant; e.keyed = c.keyed;
 			e.since_tx_s = c.last_keyed_tick < 0 ? -1.0 : double(tick - c.last_keyed_tick) * tick_s;
+			e.connected = c.connected; e.underruns = c.underruns; e.overruns = c.overruns.load(); e.clipped = c.clipped;
 			s.st.push_back(std::move(e));
 		}
 		for (auto &kv : pairs) {
@@ -721,7 +943,7 @@ struct Mixer {
 		if (v == drv_version) return;
 		drv_version = v;
 		std::lock_guard<std::mutex> lk(sh.drv_mu);
-		model = Model(cfg.khz, sh.drv);
+		model = Model(model.f_khz, sh.drv);
 		recompute_all();
 		logf("propagation drivers: SFI %.0f, R12 %.0f, Kp %.1f%s", model.drv.sfi, model.drv.r12(), model.drv.kp, model.drv.es_random ? ", random sporadic-E on" : ", sporadic-E off");
 	}
@@ -760,7 +982,7 @@ struct Mixer {
 	void build_noise(Client &c)
 	{
 		const IonoPoint ip = model.iono_at(c.st.lat, c.st.lon, sim_t);
-		c.nb = noise_floor(c.st, cfg.khz / 1000.0, sim_t, ip.foF2);
+		c.nb = noise_floor(c.st, model.f_khz / 1000.0, sim_t, ip.foF2);
 		Channel n = noise_channel(c, c.nb, n3k, cfg);
 		const bool rebuild = !c.noise || c.noise->ch.impulse.eps != n.impulse.eps || c.noise->ch.impulse.gamma != n.impulse.gamma;
 		if (rebuild) c.noise.reset(new Stream(n, std::hash<std::string>()(c.call) ^ uint64_t(tick)));
@@ -805,7 +1027,7 @@ struct Mixer {
 	Json status_for(const Client &me)
 	{
 		Json j = Json::object();
-		j.set("sim_utc", utc_string(sim_t)).set("sim_t", sim_t).set("centre_khz", cfg.khz).set("compression", compress);
+		j.set("sim_utc", utc_string(sim_t)).set("sim_t", sim_t).set("centre_khz", model.f_khz).set("compression", compress);
 		{
 			std::lock_guard<std::mutex> lk(sh.drv_mu);
 			Json w = sh.wx_json.is_obj() ? sh.wx_json : Json::object();
@@ -848,6 +1070,7 @@ struct Mixer {
 	void step()
 	{
 		const int B = cfg.block;
+		apply_restart();
 		apply_clock();
 		sim_t = sim_utc_at(tick);
 		update_drivers();
@@ -856,8 +1079,13 @@ struct Mixer {
 		std::vector<ClientP> reg;
 		{
 			std::lock_guard<std::mutex> lk(sh.reg_mu);
+			const long now = now_ms();
 			for (size_t i = 0; i < sh.registry.size();) {
-				if (sh.registry[i]->dead) sh.registry.erase(sh.registry.begin() + long(i)); else i++;
+				Client &c = *sh.registry[i];
+				// no audio connection for the grace period (a reconnecting client keeps its id meanwhile)
+				if (!c.dead && !c.connected && cfg.station_grace_s >= 0 && now - c.disconnected_ms > long(cfg.station_grace_s * 1000))
+					c.remove("no audio connection for " + std::to_string(int(cfg.station_grace_s)) + " s");
+				if (c.dead) sh.registry.erase(sh.registry.begin() + long(i)); else i++;
 			}
 			reg = sh.registry;
 		}
@@ -867,6 +1095,7 @@ struct Mixer {
 		for (auto &kv : st) if (!live.count(kv.first)) gone.push_back(kv.first);
 		for (int id : gone) leave(id);
 		for (auto &c : reg) if (!c->joined) join(c);
+		apply_updates();
 
 		// propagation recompute, spread out: at most 32 pairs per tick
 		int budget = 32;
@@ -919,7 +1148,7 @@ struct Mixer {
 			pj.push_back(&p);
 		}
 		std::vector<Client *> nj;
-		for (auto &kv : st) if (!kv.second->keyed) nj.push_back(kv.second.get());
+		for (auto &kv : st) if (!kv.second->keyed && kv.second->connected) nj.push_back(kv.second.get());   // nobody hears a disconnected receiver
 		const std::vector<float> zeros(static_cast<size_t>(B), 0.f);
 		const auto t0 = std::chrono::steady_clock::now();
 		pool.run(pj.size() + nj.size(), [&](size_t i) {
@@ -932,10 +1161,12 @@ struct Mixer {
 		// mix and send
 		std::vector<double> acc(static_cast<size_t>(B));
 		std::vector<int16_t> rx(static_cast<size_t>(B));
-		std::vector<uint8_t> frame;
+		std::string frame;
 		const double now_real = double(now_ms()) / 1000.0;
 		for (auto &kv : st) {
 			Client &c = *kv.second;
+			if (!c.connected) { c.was_connected = false; continue; }
+			if (!c.was_connected) { c.was_connected = true; c.next_status_real = 0; }   // a STATUS right after (re)connecting
 			uint32_t flags = c.flag_underrun ? proto::kFlagUnderrun : 0u;
 			if (c.keyed) { std::fill(rx.begin(), rx.end(), 0); flags |= proto::kFlagMuted; }
 			else {
@@ -958,16 +1189,16 @@ struct Mixer {
 				if (c.overrun_flag) { flags |= proto::kFlagOverrun; c.overrun_flag = false; }
 			}
 			frame.clear();
-			proto::audio_frame(frame, uint64_t(tick), flags, rx.data(), rx.size());
-			if (c.want_status.exchange(false) || now_real >= c.next_status_real) {
-				proto::frame(frame, proto::STATUS, status_for(c).dump());
+			ws::encode(frame, ws::Binary, proto::audio_payload(uint64_t(tick), flags, rx.data(), rx.size()));
+			if (now_real >= c.next_status_real) {
+				ws::encode(frame, ws::Text, status_for(c).set("type", "status").dump());
 				c.next_status_real = now_real + cfg.status_every_s;
 			}
-			c.send(frame, size_t(proto::kRate) * 2 * 5);
+			c.send_raw(frame, size_t(proto::kRate) * 2 * 5);
 		}
-		if (cfg.web && (force_snap || tick % 10 == 0)) {
+		if (force_snap || tick % 10 == 0) {
 			publish_snapshot();
-			if (force_snap) { force_snap = false; sh.clk_done = clk_seen; }
+			if (force_snap) { force_snap = false; sh.clk_done = clk_seen; sh.restart_done = restart_seen; }
 		}
 		tick++;
 	}
@@ -1076,11 +1307,115 @@ static const char *antenna_name(AntennaType t)
 	return "?";
 }
 
+// The "propagation" group of the state file, from the settings.
+static Json propagation_json(const Settings &s)
+{
+	auto o = [](double v) { return v > 0 ? Json(v) : Json(); };
+	return Json::object().set("wx_source", s.wx_swpc ? "swpc" : "manual")
+	    .set("sfi", s.sfi_set ? Json(s.sfi) : Json()).set("kp", s.kp_set ? Json(s.kp) : Json()).set("ssn", s.ssn_set && s.ssn >= 0 ? Json(s.ssn) : Json())
+	    .set("foF2", o(s.foF2)).set("foE", o(s.foE)).set("hmF2", o(s.hmF2)).set("foEs", o(s.foEs)).set("muf3000", o(s.muf3000))
+	    .set("sporadic_e", s.es_random).set("es_seed", double(s.es_seed));
+}
+
+// Read --state FILE and apply its groups over the command line's values (each group whole, after the same
+// range checks as the command line; an invalid group is ignored with a log line). Logs what came from where.
+static void restore_state(Config &cfg, StateFile &sf)
+{
+	std::string body;
+	const char *path = sf.path.c_str();
+	if (!atmos::swpc::read_file(sf.path, body)) {
+		logf("state: %s does not exist yet: the command line applies; changes made through the web page or API will be saved there", path);
+		return;
+	}
+	Json d;
+	try { d = Json::parse(body); } catch (const std::exception &e) {
+		logf("state: %s is not valid JSON (%s): IGNORED, the command line applies; the next change through the API overwrites it", path, e.what());
+		return;
+	}
+	if (!d.is_obj()) { logf("state: %s is not a JSON object: IGNORED", path); return; }
+	sf.doc = d;
+	std::string e;
+	bool any = false;
+	const Json &f = d["frequency"];
+	if (f.is_obj()) {
+		const double k = f["centre_khz"].number_or(-1);
+		if (k >= 1000 && k <= 30000) { logf("state: centre frequency %.1f kHz from %s (command line: %.1f kHz)", k, path, cfg.khz); cfg.khz = k; any = true; }
+		else logf("state: %s: \"frequency\" is invalid (centre_khz must be 1000-30000): ignored", path);
+	}
+	const Json &p = d["propagation"];
+	if (p.is_obj()) {
+		Config c = cfg;
+		bool ok = true;
+		const std::string src = p["wx_source"].string_or("");
+		if (src == "swpc" || src == "manual") c.wx_swpc = src == "swpc"; else { ok = false; e = "wx_source must be swpc or manual"; }
+		auto num = [&](const char *k, const Limit &l, double &dst, bool *flag, double dflt, bool is_override) {
+			const Json &v = p[k];
+			if (v.is_null()) { if (flag) *flag = false; dst = dflt; return; }
+			if (!v.is_num() || !in_limit(l, v.num, e, is_override)) { ok = false; return; }
+			dst = v.num;
+			if (flag) *flag = true;
+		};
+		num("sfi", kLimSfi, c.drv.sfi, &c.sfi_set, 120, false);
+		num("kp", kLimKp, c.drv.kp, &c.kp_set, 2, false);
+		num("ssn", kLimSsn, c.drv.ssn, &c.ssn_set, -1, false);
+		num("foF2", kLimFoF2, c.drv.foF2_mhz, nullptr, 0, true);
+		num("foE", kLimFoE, c.drv.foE_mhz, nullptr, 0, true);
+		num("hmF2", kLimHmF2, c.drv.hmF2_km, nullptr, 0, true);
+		num("foEs", kLimFoEs, c.drv.foEs_mhz, nullptr, 0, true);
+		num("muf3000", kLimMuf, c.drv.muf3000_mhz, nullptr, 0, true);
+		if (p["sporadic_e"].type == Json::Bool) c.drv.es_random = p["sporadic_e"].b;
+		if (p["es_seed"].is_num() && p["es_seed"].num >= 0) c.drv.es_seed = uint64_t(p["es_seed"].num);
+		if (ok) { cfg = c; any = true; logf("state: propagation settings from %s (they replace the command line's): %s", path, p.dump().c_str()); }
+		else logf("state: %s: \"propagation\" is invalid (%s): ignored", path, e.c_str());
+	}
+	const Json &k = d["clock"];
+	if (k.is_obj()) {
+		if (k["live"].bool_or(false)) { cfg.start_now = true; cfg.compress = 1; any = true; logf("state: clock from %s: real time (now, x1)", path); }
+		else if (k["sim_t"].is_num() && k["wall_t"].is_num() && k["compress"].is_num() && in_limit(kLimCompress, k["compress"].num, e)) {
+			cfg.compress = k["compress"].num;
+			cfg.start_utc = k["sim_t"].num + cfg.compress * (wall_utc() - k["wall_t"].num);
+			cfg.start_now = false;
+			any = true;
+			logf("state: clock from %s: x%g, continuing from %s at %s, so now %s", path, cfg.compress, utc_string(k["sim_t"].num).c_str(),
+			     utc_string(k["wall_t"].num).c_str(), utc_string(cfg.start_utc).c_str());
+		} else logf("state: %s: \"clock\" is invalid: ignored", path);
+	}
+	if (!any) logf("state: %s holds nothing to restore yet: the command line applies", path);
+}
+
 struct Web {
 	const Config &cfg;
 	Shared &sh;
 	double started_wall;
 	std::chrono::steady_clock::time_point last_forced{};
+	std::chrono::steady_clock::time_point last_restart{};
+	bool restarted = false;
+	Json last_restart_json;              // null until a band restart
+
+	void save_propagation()
+	{
+		if (sh.state.path.empty()) return;
+		Json j;
+		{ std::lock_guard<std::mutex> lk(sh.drv_mu); j = propagation_json(sh.set); }
+		sh.state.put("propagation", j);
+	}
+	void save_clock()
+	{
+		if (sh.state.path.empty()) return;
+		Snapshot snap;
+		{ std::lock_guard<std::mutex> lk(sh.snap_mu); snap = sh.snap; }
+		if (snap.compress == 1 && std::fabs(snap.sim_t - snap.wall) < 2) sh.state.put("clock", Json::object().set("live", true));
+		else sh.state.put("clock", Json::object().set("sim_t", snap.sim_t).set("wall_t", snap.wall).set("compress", snap.compress));
+	}
+
+	// live stations (calls) right now, from the registry
+	std::vector<std::string> on_air()
+	{
+		std::vector<std::string> v;
+		std::lock_guard<std::mutex> lk(sh.reg_mu);
+		for (auto &c : sh.registry) if (!c->dead) v.push_back(c->call);
+		return v;
+	}
 
 	static Json opt(double v) { return v > 0 ? Json(v) : Json(); }
 
@@ -1097,8 +1432,17 @@ struct Web {
 		}
 		const double wall = wall_utc();
 		Json j = Json::object();
-		j.set("version", ATMOS_VERSION).set("server", kVersionString).set("auth_required", !cfg.web_token.empty());
-		j.set("centre_khz", cfg.khz).set("centre_khz_live", false).set("segment_lo_khz", cfg.khz - 1.5).set("segment_hi_khz", cfg.khz + 1.5);
+		j.set("version", ATMOS_VERSION).set("server", kVersionString).set("auth_required", admin_on());
+		j.set("auth", Json::object().set("login", login_on()).set("token", !cfg.web_token.empty())
+		                  .set("reads_need_login", login_on() && !cfg.web_public_reads).set("station_password", !cfg.station_password.empty()));
+		const double khz = sh.centre_khz.load();
+		j.set("centre_khz", khz).set("centre_khz_live", true).set("segment_lo_khz", khz - 1.5).set("segment_hi_khz", khz + 1.5);
+		j.set("last_restart", last_restart_json);
+		{
+			std::lock_guard<std::mutex> lk(sh.state.mu);
+			j.set("state_file", sh.state.path.empty() ? Json() : Json(Json::object().set("path", sh.state.path)
+			                        .set("error", sh.state.error.empty() ? Json() : Json(sh.state.error))));
+		}
 
 		Json clk = Json::object();
 		clk.set("sim_utc", utc_string(snap.sim_t)).set("sim_t", snap.sim_t).set("compress", snap.compress)
@@ -1164,7 +1508,7 @@ struct Web {
 			Json o = Json::object();
 			o.set("id", e.id).set("call", e.call).set("lat", e.lat).set("lon", e.lon).set("noise", noise_name(e.noise)).set("antenna", a)
 			 .set("tx_w", e.tx_w).set("keying", e.keying).set("keyed", e.keyed).set("last_tx_s", e.since_tx_s >= 0 ? Json(e.since_tx_s) : Json())
-			 .set("noise_dbm_3k", e.noise_dbm).set("foF2", p.foF2).set("muf3000", p.foF2 * p.m3000);
+			 .set("noise_dbm_3k", e.noise_dbm).set("foF2", p.foF2).set("muf3000", p.foF2 * p.m3000).set("connected", e.connected);
 			sa.push(o);
 		}
 		j.set("stations", sa);
@@ -1181,13 +1525,251 @@ struct Web {
 	static http::Response json(int status, const Json &j) { http::Response r; r.status = status; r.body = j.dump(); return r; }
 	static http::Response error(int status, const std::string &m) { return json(status, Json::object().set("error", m)); }
 
-	bool authorized(const http::Request &rq) const
+	// ---- authentication (docs/api.md "Authentication"). All of it is off by default.
+	//  admin: an HTTP Basic login (--web-user/--web-password) and/or a bearer token (--web-token); either one
+	//         authorises a change; with a login, the page and the reads need it too unless --web-public-reads
+	//  stations: registration is open unless --station-password; a station's own requests use its session token
+	bool login_on() const { return !cfg.web_user.empty(); }
+	bool admin_on() const { return login_on() || !cfg.web_token.empty(); }
+	bool basic_ok(const http::Request &rq) const
 	{
-		if (cfg.web_token.empty()) return true;
-		const std::string want = "Bearer " + cfg.web_token, &got = rq.header("authorization");
-		unsigned char diff = got.size() == want.size() ? 0 : 1;   // constant time over the expected length
-		for (size_t i = 0; i < want.size(); i++) diff |= static_cast<unsigned char>(want[i] ^ (i < got.size() ? got[i] : 0));
-		return diff == 0;
+		if (!login_on()) return false;
+		const std::string &h = rq.header("authorization");
+		if (h.size() < 7 || http::lower(h.substr(0, 6)) != "basic ") return false;
+		std::string dec;
+		if (!ws::unbase64(http::trim(h.substr(6)), dec)) return false;
+		const size_t c = dec.find(':');
+		if (c == std::string::npos) return false;
+		const bool u = ct_equal(dec.substr(0, c), cfg.web_user), p = ct_equal(dec.substr(c + 1), cfg.web_password);
+		return u && p;
+	}
+	bool bearer_ok(const http::Request &rq) const
+	{
+		if (cfg.web_token.empty()) return false;
+		return ct_equal(rq.header("authorization"), "Bearer " + cfg.web_token);
+	}
+	bool admin_ok(const http::Request &rq) const { return !admin_on() || basic_ok(rq) || bearer_ok(rq); }
+	bool read_ok(const http::Request &rq) const { return !login_on() || cfg.web_public_reads || basic_ok(rq) || bearer_ok(rq); }
+	http::Response unauthorized(const http::Request &rq, bool change)
+	{
+		http::Response r = error(401, login_on() ? "this needs the server's login (HTTP Basic) or its token"
+		                                         : "changes need the server's token: send Authorization: Bearer <token>");
+		// the page asks with its own dialog (it sends X-Atmos-UI): a Basic challenge would make the browser ask too
+		if (login_on()) r.headers.push_back({"WWW-Authenticate", rq.header("x-atmos-ui").empty() ? "Basic realm=\"atmos\", charset=\"UTF-8\"" : "AtmosLogin realm=\"atmos\""});
+		else r.headers.push_back({"WWW-Authenticate", "Bearer realm=\"atmos\""});
+		if (change) logf("web: refused a change from %s (no or wrong credentials)", rq.peer.c_str());
+		return r;
+	}
+
+	// ---- stations (docs/api.md "Stations")
+	ClientP find_station(int id)
+	{
+		std::lock_guard<std::mutex> lk(sh.reg_mu);
+		for (auto &c : sh.registry) if (c->id == id && !c->dead) return c;
+		return nullptr;
+	}
+	static bool station_token_ok(const http::Request &rq, const Client &c, const std::string &query_token = "")
+	{
+		const std::string &h = rq.header("x-atmos-station-token");
+		return !c.token.empty() && (ct_equal(h, c.token) || (!query_token.empty() && ct_equal(query_token, c.token)));
+	}
+	static std::string query_param(const std::string &q, const std::string &name)
+	{
+		size_t i = 0;
+		while (i <= q.size()) {
+			const size_t e = q.find('&', i);
+			const std::string kv = q.substr(i, e == std::string::npos ? std::string::npos : e - i);
+			const size_t eq = kv.find('=');
+			if (kv.substr(0, eq) == name && eq != std::string::npos) {
+				std::string v, raw = kv.substr(eq + 1);
+				for (size_t k = 0; k < raw.size(); k++) {
+					if (raw[k] == '%' && k + 2 < raw.size() && std::isxdigit(static_cast<unsigned char>(raw[k + 1])) && std::isxdigit(static_cast<unsigned char>(raw[k + 2]))) {
+						v += char(std::stoi(raw.substr(k + 1, 2), nullptr, 16)); k += 2;
+					} else v += raw[k] == '+' ? ' ' : raw[k];
+				}
+				return v;
+			}
+			if (e == std::string::npos) break;
+			i = e + 1;
+		}
+		return "";
+	}
+	static Json antenna_json(const Antenna &a)
+	{
+		Json j = Json::object().set("type", antenna_name(a.type)).set("height_m", a.height_m);
+		if (a.type == AntennaType::Yagi) j.set("gain_dbi", a.gain_dbi).set("azimuth_deg", a.azimuth_deg);
+		return j;
+	}
+	Json station_json(Client &c, const Snapshot &snap)
+	{
+		Station s; bool ptt, intf;
+		{ std::lock_guard<std::mutex> lk(c.upd_mu); s = c.want_st; ptt = c.want_ptt_only; intf = c.want_interference; }
+		Json j = Json::object();
+		j.set("id", c.id).set("call", c.call).set("lat", s.lat).set("lon", s.lon).set("noise", noise_name(s.noise)).set("antenna", antenna_json(s.ant))
+		 .set("tx_w", s.tx_w).set("keying", ptt ? "ptt" : "vox").set("interference", intf).set("connected", c.connected.load());
+		for (auto &e : snap.st) if (e.id == c.id) {
+			j.set("keyed", e.keyed).set("last_tx_s", e.since_tx_s >= 0 ? Json(e.since_tx_s) : Json()).set("noise_dbm_3k", e.noise_dbm);
+			break;
+		}
+		return j;
+	}
+	// The same JSON as the audio socket's "status" event, from the snapshot (the station's view of the band)
+	Json status_json(const Snapshot &snap, int id)
+	{
+		const SnapStation *me = nullptr;
+		for (auto &e : snap.st) if (e.id == id) me = &e;
+		if (!me) return Json();
+		Json j = Json::object();
+		j.set("sim_utc", utc_string(snap.sim_t)).set("sim_t", snap.sim_t).set("centre_khz", snap.khz).set("compression", snap.compress);
+		{
+			std::lock_guard<std::mutex> lk(sh.drv_mu);
+			Json w = sh.wx_json.is_obj() ? sh.wx_json : Json::object();
+			w.set("sfi", sh.drv.sfi).set("r12", sh.drv.r12()).set("kp", sh.drv.kp).set("sporadic_e", sh.drv.es_random);
+			j.set("wx", w);
+		}
+		j.set("you", Json::object().set("id", me->id).set("call", me->call).set("keyed", me->keyed).set("noise_dbm_3k", me->noise_dbm)
+		                 .set("noise", noise_name(me->noise)).set("underruns", me->underruns).set("overruns", me->overruns).set("clipped_samples", me->clipped));
+		Json arr = Json::array();
+		for (auto &o : snap.st) {
+			if (o.id == id) continue;
+			Json e = Json::object();
+			e.set("id", o.id).set("call", o.call).set("lat", o.lat).set("lon", o.lon).set("keyed", o.keyed);
+			auto side = [&](int a, int b) {
+				Json sd = Json::object();
+				for (auto &p : snap.pairs) if (p.tx == a && p.rx == b) {
+					sd.set("snr_db", p.snr_db).set("verdict", p.verdict).set("mode", p.mode).set("audible", p.audible).set("taps", p.taps);
+					e.set("dist_km", p.dist_km);
+				}
+				return sd;
+			};
+			e.set("from", side(o.id, id)).set("to", side(id, o.id));
+			arr.push(e);
+		}
+		j.set("stations", arr);
+		j.set("server", Json::object().set("stations", int(snap.st.size())).set("max_stations", cfg.max_stations).set("load", snap.load).set("late_ticks", snap.late));
+		return j;
+	}
+	Snapshot snapshot() { std::lock_guard<std::mutex> lk(sh.snap_mu); return sh.snap; }
+
+	http::Response post_station(const http::Request &rq)
+	{
+		if (!cfg.station_password.empty() && !ct_equal(rq.header("x-atmos-station-password"), cfg.station_password))
+			return error(401, "this server needs a station password to register: send X-Atmos-Station-Password");
+		Json j;
+		try { j = Json::parse(rq.body); } catch (const std::exception &e) { return error(400, std::string("body is not JSON: ") + e.what()); }
+		StationFields f;
+		std::string err;
+		if (!parse_station(j, f, false, err)) return error(400, err);
+		auto c = std::make_shared<Client>();
+		c->call = f.call; c->st = f.st; c->ptt_only = f.ptt_only; c->interference = f.interference && cfg.interference;
+		c->want_st = f.st; c->want_ptt_only = f.ptt_only; c->want_interference = f.interference;
+		c->token = random_token();
+		c->disconnected_ms = now_ms();
+		{
+			std::lock_guard<std::mutex> lk(sh.reg_mu);
+			int live = 0;
+			for (auto &r : sh.registry) if (!r->dead) {
+				live++;
+				if (r->call == f.call) return error(409, "call sign " + f.call + " is already on the frequency (DELETE it first, or wait for it to time out)");
+			}
+			if (live >= cfg.max_stations) {
+				http::Response r = error(503, "server full (" + std::to_string(cfg.max_stations) + " stations)");
+				r.headers.push_back({"Retry-After", "10"});
+				return r;
+			}
+			c->id = sh.next_id++;
+			sh.registry.push_back(c);
+		}
+		logf("station %d %s registered from %s: %.4f,%.4f noise %s, %.0f W, %s keying%s", c->id, c->call.c_str(), rq.peer.c_str(), f.st.lat, f.st.lon,
+		     noise_name(f.st.noise), f.st.tx_w, f.ptt_only ? "ptt" : "vox", c->interference ? "" : ", no site interference");
+		Json r = welcome_event(*c, cfg, sh);
+		r.obj.erase(r.obj.begin());   // drop "type": this is the registration answer, not an event
+		const std::string path = "/ws/stations/" + std::to_string(c->id);
+		r.set("token", c->token).set("ws_url", path + "?token=" + c->token).set("ws_path", path).set("grace_s", cfg.station_grace_s)
+		 .set("station", station_json(*c, snapshot()));
+		http::Response resp = json(201, r);
+		resp.headers.push_back({"Location", "/api/stations/" + std::to_string(c->id)});
+		return resp;
+	}
+
+	http::Response station_one(const http::Request &rq, int id)
+	{
+		ClientP c = find_station(id);
+		if (!c) return error(404, "no station " + std::to_string(id) + " (it left, timed out or the band was restarted: register again)");
+		const bool own = station_token_ok(rq, *c), admin = admin_on() && (basic_ok(rq) || bearer_ok(rq));
+		if (rq.method == "GET" || rq.method == "HEAD") {
+			if (!own && !read_ok(rq)) return unauthorized(rq, false);
+			const Snapshot snap = snapshot();
+			Json j = station_json(*c, snap);
+			j.set("centre_khz", sh.centre_khz.load()).set("status", status_json(snap, id));
+			return json(200, j);
+		}
+		if (rq.method == "PATCH") {
+			if (!own && !admin) return error(401, "changing a station needs its token: send X-Atmos-Station-Token");
+			if (http::lower(rq.header("content-type")).compare(0, 16, "application/json") != 0) return error(415, "send the request with Content-Type: application/json");
+			Json j;
+			try { j = Json::parse(rq.body); } catch (const std::exception &e) { return error(400, std::string("body is not JSON: ") + e.what()); }
+			StationFields f;
+			{ std::lock_guard<std::mutex> lk(c->upd_mu); f.st = c->want_st; f.ptt_only = c->want_ptt_only; f.interference = c->want_interference; }
+			std::string err;
+			if (!parse_station(j, f, true, err)) return error(400, err);
+			{
+				std::lock_guard<std::mutex> lk(c->upd_mu);
+				c->want_st = f.st; c->want_ptt_only = f.ptt_only; c->want_interference = f.interference;
+				c->upd_pending = true;
+			}
+			return json(200, station_json(*c, snapshot()));
+		}
+		if (rq.method == "DELETE") {
+			if (!own && !admin) return error(401, "deleting a station needs its token (X-Atmos-Station-Token) or the server's admin credentials");
+			c->remove(own ? "deleted by the station" : "deleted by an administrator");
+			c->begin_close(ws::kStationRemoved, "station deleted", Json::object().set("type", "closing").set("code", int(ws::kStationRemoved))
+			                                                                  .set("reason", "station_removed").set("message", c->why()));
+			sh.wake_io();
+			logf("station %d %s: %s (from %s)", c->id, c->call.c_str(), c->why().c_str(), rq.peer.c_str());
+			return json(200, Json::object().set("deleted", id));
+		}
+		http::Response r = error(405, "use GET, PATCH or DELETE");
+		r.headers.push_back({"Allow", "GET, HEAD, PATCH, DELETE"});
+		return r;
+	}
+
+	http::Response get_stations(const http::Request &rq)
+	{
+		if (!read_ok(rq)) return unauthorized(rq, false);
+		std::vector<ClientP> all;
+		{ std::lock_guard<std::mutex> lk(sh.reg_mu); for (auto &c : sh.registry) if (!c->dead) all.push_back(c); }
+		const Snapshot snap = snapshot();
+		Json a = Json::array();
+		for (auto &c : all) a.push(station_json(*c, snap));
+		return json(200, Json::object().set("centre_khz", sh.centre_khz.load()).set("max_stations", cfg.max_stations).set("stations", a));
+	}
+
+	// GET /ws/stations/{id}?token=... with the WebSocket upgrade headers -> 101, then the socket is the I/O thread's
+	http::Response ws_upgrade(const http::Request &rq, int id)
+	{
+		if (rq.method != "GET") { http::Response r = error(405, "a WebSocket opens with GET"); r.headers.push_back({"Allow", "GET"}); return r; }
+		ClientP c = find_station(id);
+		if (!c) return error(404, "no station " + std::to_string(id) + ": register with POST /api/stations first");
+		if (!station_token_ok(rq, *c, query_param(rq.query, "token"))) return error(401, "wrong or missing station token (?token= or X-Atmos-Station-Token)");
+		if (http::lower(rq.header("upgrade")) != "websocket") return error(400, "this is a WebSocket endpoint: send Upgrade: websocket");
+		if (http::lower(rq.header("connection")).find("upgrade") == std::string::npos) return error(400, "send Connection: Upgrade");
+		if (rq.header("sec-websocket-version") != "13") {
+			http::Response r = error(426, "WebSocket version 13 only");
+			r.headers.push_back({"Sec-WebSocket-Version", "13"});
+			return r;
+		}
+		std::string key = rq.header("sec-websocket-key"), raw;
+		if (!ws::unbase64(key, raw) || raw.size() != 16) return error(400, "bad Sec-WebSocket-Key");
+		http::Response r;
+		r.status = 101;
+		r.headers = {{"Upgrade", "websocket"}, {"Connection", "Upgrade"}, {"Sec-WebSocket-Accept", ws::accept_key(key)}};
+		Shared *shp = &sh;
+		r.upgrade = [shp, c](int fd, const std::string &left, const std::string &peer) {
+			{ std::lock_guard<std::mutex> lk(shp->att_mu); shp->attach_q.push_back(Shared::Attach{fd, c, left, peer}); }
+			shp->wake_io();
+		};
+		return r;
 	}
 
 	http::Response post_settings(const http::Request &rq)
@@ -1246,8 +1828,8 @@ struct Web {
 				else { has_comp = true; comp = v.num; }
 			}
 			else if (k == "centre_khz" || k == "khz")
-				return error(409, "the centre frequency cannot be changed while the server runs: stations read it once, when they "
-				                  "connect (WELCOME), and would keep showing the old one. Restart the server with --khz.");
+				return error(409, "the centre frequency is changed with POST /api/frequency {\"khz\": F, \"confirm\": true}: it disconnects "
+				                  "every station (they must reconnect), so it is not a setting (docs/api.md)");
 			else return error(400, "unknown setting '" + k + "'");
 			if (!ok) return error(400, e);
 		}
@@ -1283,6 +1865,7 @@ struct Web {
 			apply_settings_locked(sh);
 		}
 		sh.wx_cv.notify_all();
+		if (wx_change) save_propagation();
 		if (has_utc || has_comp) {
 			long req;
 			{
@@ -1293,6 +1876,7 @@ struct Web {
 			}
 			const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
 			while (sh.clk_done.load() < req && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			save_clock();
 		}
 		return json(200, state());
 	}
@@ -1316,9 +1900,78 @@ struct Web {
 			apply_settings_locked(sh);   // the last load (if any) applies at once; the fetch result follows
 		}
 		sh.wx_cv.notify_all();
+		save_propagation();
 		Json st = state();
 		st.set("forced", force);
 		return json(202, st);
+	}
+
+	// POST /api/frequency and POST /api/restart: a band restart (docs/api.md). Disruptive by design: every
+	// station is disconnected, so it needs "confirm": true, and restarts are at most one per kRestartGap.
+	static constexpr int kRestartGapS = 3;
+	http::Response band_restart(const http::Request &rq, bool frequency)
+	{
+		Json j;
+		try { j = Json::parse(rq.body.empty() ? "{}" : rq.body); } catch (const std::exception &e) { return error(400, std::string("body is not JSON: ") + e.what()); }
+		if (!j.is_obj()) return error(400, "body must be a JSON object");
+		const double cur = sh.centre_khz.load();
+		double khz = cur;
+		bool confirm = false, has_khz = false;
+		for (auto &kv : j.obj) {
+			if (kv.first == "confirm") {
+				if (kv.second.type != Json::Bool) return error(400, "confirm must be true or false");
+				confirm = kv.second.b;
+			} else if (frequency && (kv.first == "khz" || kv.first == "centre_khz")) {
+				if (!kv.second.is_num() || !(kv.second.num >= 1000 && kv.second.num <= 30000)) return error(400, kv.first + " must be a number, 1000-30000 kHz");
+				khz = std::round(kv.second.num * 10) / 10; has_khz = true;   // 100 Hz resolution, as shown
+			} else return error(400, "unknown key '" + kv.first + "'" + (frequency ? " (khz, confirm)" : " (confirm)"));
+		}
+		if (frequency && !has_khz) return error(400, "khz is required (1000-30000)");
+		if (frequency && std::fabs(khz - cur) < 0.05) {
+			Json st = state(); st.set("changed", false).set("disconnected", 0);
+			return json(200, st);   // already there: nobody is disconnected (use /api/restart to restart anyway)
+		}
+		const std::vector<std::string> calls = on_air();
+		if (!confirm) {
+			char b[512];
+			if (frequency)
+				std::snprintf(b, sizeof b, "changing the frequency from %.1f to %.1f kHz disconnects every station (%zu registered now) and cuts off any "
+				                           "over in progress; registrations are kept and each station must reconnect (atmos 2.x clients do it by "
+				                           "themselves). Send \"confirm\": true to do it.", cur, khz, calls.size());
+			else
+				std::snprintf(b, sizeof b, "restarting the band disconnects every station (%zu registered now), drops every registration and resets "
+				                           "every path; each station must register again (atmos 2.x clients do it by themselves). "
+				                           "Send \"confirm\": true to do it.", calls.size());
+			Json e = Json::object().set("error", b).set("confirm_required", true).set("stations", int(calls.size()));
+			Json ca = Json::array(); for (auto &c : calls) ca.push(c);
+			e.set("calls", ca).set("centre_khz", cur);
+			if (frequency) e.set("new_khz", khz);
+			return json(409, e);
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (restarted && now - last_restart < std::chrono::seconds(kRestartGapS)) {
+			http::Response r = error(429, "a band restart ran less than " + std::to_string(kRestartGapS) + " s ago; wait and try again");
+			r.headers.push_back({"Retry-After", std::to_string(kRestartGapS)});
+			return r;
+		}
+		restarted = true; last_restart = now;
+		const char *reason = frequency ? "frequency_change" : "restart";
+		logf("web: band restart (%s, %.1f -> %.1f kHz) from %s", reason, cur, khz, rq.peer.c_str());
+		long req;
+		{
+			std::lock_guard<std::mutex> lk(sh.restart_mu);
+			sh.restart_khz = khz; sh.restart_reason = reason;
+			req = ++sh.restart_req;
+		}
+		const auto until = now + std::chrono::milliseconds(1000);
+		while (sh.restart_done.load() < req && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		const int dropped = sh.restart_done.load() >= req ? sh.restart_dropped.load() : int(calls.size());
+		if (frequency) sh.state.put("frequency", Json::object().set("centre_khz", khz));
+		last_restart_json = Json::object().set("utc", utc_string(wall_utc())).set("reason", reason).set("from_khz", cur).set("centre_khz", khz)
+		                        .set("disconnected", dropped);
+		Json st = state();
+		st.set("changed", true).set("disconnected", dropped);
+		return json(200, st);
 	}
 
 	http::Response handle(const http::Request &rq)
@@ -1329,8 +1982,32 @@ struct Web {
 			r.headers.push_back({"Allow", allow});
 			return r;
 		};
+		auto id_after = [&](const std::string &prefix) -> int {   // /prefix/{id}, else -1
+			if (rq.path.compare(0, prefix.size(), prefix) != 0 || rq.path.size() == prefix.size() || rq.path.size() > prefix.size() + 9) return -1;
+			for (size_t i = prefix.size(); i < rq.path.size(); i++) if (!std::isdigit(static_cast<unsigned char>(rq.path[i]))) return -1;
+			return std::atoi(rq.path.c_str() + prefix.size());
+		};
+		if (rq.path == "/healthz") {   // always open: container health checks
+			if (!get) return only("GET, HEAD");
+			http::Response r; r.content_type = "text/plain; charset=utf-8"; r.body = "ok\n";
+			return r;
+		}
+		// stations: always served (also with --no-web)
+		if (const int id = id_after("/ws/stations/"); id >= 0) return ws_upgrade(rq, id);
+		if (rq.path == "/api/stations") {
+			if (get) return get_stations(rq);
+			if (rq.method != "POST") return only("GET, HEAD, POST");
+			if (http::lower(rq.header("content-type")).compare(0, 16, "application/json") != 0) return error(415, "send the request with Content-Type: application/json");
+			return post_station(rq);
+		}
+		if (const int id = id_after("/api/stations/"); id >= 0) return station_one(rq, id);
+
+		const bool admin_path = rq.path == "/" || rq.path == "/index.html" || rq.path == "/api/state" || rq.path == "/api/settings" ||
+		                        rq.path == "/api/swpc/refresh" || rq.path == "/api/frequency" || rq.path == "/api/restart";
+		if (admin_path && !cfg.web) return error(404, "the web page and admin API are off on this server (--no-web)");
 		if (rq.path == "/" || rq.path == "/index.html") {
 			if (!get) return only("GET, HEAD");
+			if (!read_ok(rq)) return unauthorized(rq, false);
 			http::Response r;
 			r.content_type = "text/html; charset=utf-8";
 			r.body = kWebPage;
@@ -1339,31 +2016,26 @@ struct Web {
 			             {"Referrer-Policy", "no-referrer"}, {"X-Frame-Options", "DENY"}};
 			return r;
 		}
-		if (rq.path == "/healthz") {
-			if (!get) return only("GET, HEAD");
-			http::Response r; r.content_type = "text/plain; charset=utf-8"; r.body = "ok\n";
-			return r;
-		}
 		if (rq.path == "/api/state") {
 			if (!get) return only("GET, HEAD");
+			if (!read_ok(rq)) return unauthorized(rq, false);
 			return json(200, state());
 		}
-		if (rq.path == "/api/settings" || rq.path == "/api/swpc/refresh") {
+		if (admin_path) {
 			if (rq.method != "POST") return only("POST");
-			if (!authorized(rq)) {
-				http::Response r = error(401, "changes need the server's token: send Authorization: Bearer <token>");
-				r.headers.push_back({"WWW-Authenticate", "Bearer realm=\"atmos\""});
-				logf("web: refused a change from %s (no or wrong token)", rq.peer.c_str());
-				return r;
-			}
+			if (!admin_ok(rq)) return unauthorized(rq, true);
 			// JSON only: a cross-site form cannot send this type without a CORS preflight, which is never answered
 			if (http::lower(rq.header("content-type")).compare(0, 16, "application/json") != 0)
 				return error(415, "send the request with Content-Type: application/json");
+			if (rq.path == "/api/frequency") return band_restart(rq, true);
+			if (rq.path == "/api/restart") return band_restart(rq, false);
 			return rq.path == "/api/settings" ? post_settings(rq) : post_refresh(rq);
 		}
 		return error(404, "not found: " + rq.path.substr(0, 200));
 	}
 };
+
+static bool admin_on_cfg(const Config &c) { return !c.web_user.empty() || !c.web_token.empty(); }
 
 // ---------------------------------------------------------------------------------------------------
 // CPU benchmark: N stations, all transmitting noise, every ordered pair computed, nobody muted
@@ -1456,7 +2128,7 @@ static void usage()
 {
 	std::printf(
 	    "usage: atmos-server [options]\n"
-	    "  One simulated 3 kHz HF segment shared by networked stations (atmos flavor 2). Protocol: docs/server.md.\n"
+	    "  One simulated 3 kHz HF segment shared by networked stations. REST API: docs/api.md; audio: docs/server.md.\n"
 	    "\n"
 	    "  --now                 model the band as it is right now: the clock at the current UTC, space weather\n"
 	    "                        from NOAA SWPC (cached; offline falls back to the cache, then to defaults)\n"
@@ -1470,8 +2142,10 @@ static void usage()
 	    "  --no-es | --es-seed N random sporadic-E patches off / their seed\n"
 	    "  --cache DIR           SWPC cache directory (default $XDG_CACHE_HOME/atmos or ~/.cache/atmos)\n"
 	    "\n"
-	    "  --bind ADDR           listen address (default 127.0.0.1; use 0.0.0.0 for the LAN)\n"
-	    "  --port N              TCP port (default 7373; 0 = any free port, printed on stdout)\n"
+	    "  ONE port carries everything: the web page, the REST API (docs/api.md) and the stations' audio\n"
+	    "  WebSockets (docs/server.md). Stations register with POST /api/stations.\n"
+	    "  --bind ADDR           listen address (default 0.0.0.0: ALL interfaces; 127.0.0.1 for this host only)\n"
+	    "  --port N              TCP port (default 8080; 0 = any free port, printed on stdout as `listening ADDR PORT`)\n"
 	    "  --max-stations N      station cap (default 16; see docs/server.md for the CPU budget)\n"
 	    "  --threads N           DSP worker threads besides the mixer (default cores-1)\n"
 	    "  --block N             samples per tick at 9600 Hz (default 192 = 20 ms)\n"
@@ -1483,23 +2157,35 @@ static void usage()
 	    "  --vox-threshold N     |sample| that keys a VOX station (default 500)   --vox-hang S (default 0.02)\n"
 	    "  --no-fading           levels only: no multipath, no Doppler (for calibration)\n"
 	    "  --no-interference     no site interference for anybody\n"
-	    "  --status-every S      seconds between unsolicited STATUS messages (default 5)\n"
-	    "  --idle-timeout S      drop a station that sends nothing for this long (default 30)\n"
+	    "  --status-every S      seconds between status events on each audio WebSocket (default 5)\n"
+	    "  --idle-timeout S      close an audio WebSocket that sends nothing for this long (default 30)\n"
+	    "  --station-grace S     remove a station whose audio WebSocket stays closed this long (default 30),\n"
+	    "                        so a reconnecting client keeps its id and settings meanwhile\n"
 	    "  --bench N [--bench-seconds S]   CPU benchmark with N stations, all keyed; prints and exits\n"
 	    "\n"
-	    "  Web page and JSON API (docs/server.md): live state, and changes to the space weather, the ionosphere\n"
-	    "  overrides, sporadic E and the simulated clock while the server runs.\n"
-	    "  --web-port N          HTTP port (default 8080; 0 = any free port, printed on stdout as `web ADDR PORT`)\n"
-	    "  --web-bind ADDR       HTTP listen address (default 0.0.0.0: ALL interfaces)\n"
-	    "  --web-token SECRET    every change (POST) needs \"Authorization: Bearer SECRET\"; reads stay open.\n"
-	    "                        Also taken from $ATMOS_WEB_TOKEN. WITHOUT A TOKEN, ANYONE WHO CAN REACH THE PORT\n"
-	    "                        CAN CHANGE THE BAND. Plain HTTP: the token crosses the network in the clear.\n"
-	    "  --no-web              no web page\n");
+	    "  Authentication: ALL OFF BY DEFAULT. Then anyone who can reach the port can change the band and\n"
+	    "  register stations. Every credential below crosses plain HTTP readable by anyone on the path: put\n"
+	    "  a TLS proxy in front before exposing the port beyond a network you trust.\n"
+	    "  --web-user NAME --web-password PASS   an HTTP Basic login for the page and the admin API. With it,\n"
+	    "                        the page and every read need the login too, unless --web-public-reads.\n"
+	    "                        Prefer $ATMOS_WEB_USER / $ATMOS_WEB_PASSWORD or --web-password-file FILE:\n"
+	    "                        a command line is visible to every user of the machine.\n"
+	    "  --web-public-reads    with a login: the page and GET /api/state stay open; changes need the login\n"
+	    "  --web-token SECRET    admin bearer token for scripts (\"Authorization: Bearer SECRET\"; also\n"
+	    "                        $ATMOS_WEB_TOKEN). Either the login or the token authorises an admin request;\n"
+	    "                        with only a token, reads stay open and changes need it.\n"
+	    "  --station-password P  registering a station needs \"X-Atmos-Station-Password: P\" (also\n"
+	    "                        $ATMOS_STATION_PASSWORD). A station's own requests use its session token.\n"
+	    "  --no-web              no web page and no admin API (the station endpoints stay)\n"
+	    "  --state FILE          save what the web page / API changes (frequency, space weather, ionosphere,\n"
+	    "                        sporadic E, clock) to FILE and restore it at startup, OVER the command line's\n"
+	    "                        values (per group; docs/server.md). Without it nothing persists.\n");
 }
 
 int main(int argc, char **argv)
 {
 	Config cfg;
+	std::string state_path, web_password_file;
 	std::string wx_mode = "manual";
 	bool now = false, utc_given = false;
 	auto need = [&](int &i) -> const char * { if (i + 1 >= argc) { std::fprintf(stderr, "missing value after %s\n", argv[i]); std::exit(2); } return argv[++i]; };
@@ -1544,10 +2230,17 @@ int main(int argc, char **argv)
 		else if (a == "--idle-timeout") cfg.idle_timeout_s = std::atof(need(i));
 		else if (a == "--bench") cfg.bench = std::atoi(need(i));
 		else if (a == "--bench-seconds") cfg.bench_s = std::atof(need(i));
-		else if (a == "--web-port") cfg.web_port = std::atoi(need(i));
-		else if (a == "--web-bind") cfg.web_bind = need(i);
+		else if (a == "--web-port") { cfg.port = std::atoi(need(i)); std::fprintf(stderr, "atmos-server: --web-port is now --port (one listener since 2.0.0)\n"); }
+		else if (a == "--web-bind") { cfg.bind = need(i); std::fprintf(stderr, "atmos-server: --web-bind is now --bind (one listener since 2.0.0)\n"); }
 		else if (a == "--web-token") cfg.web_token = need(i);
+		else if (a == "--web-user") cfg.web_user = need(i);
+		else if (a == "--web-password") cfg.web_password = need(i);
+		else if (a == "--web-password-file") web_password_file = need(i);
+		else if (a == "--web-public-reads") cfg.web_public_reads = true;
+		else if (a == "--station-password") cfg.station_password = need(i);
+		else if (a == "--station-grace") cfg.station_grace_s = std::atof(need(i));
 		else if (a == "--no-web") cfg.web = false;
+		else if (a == "--state") state_path = need(i);
 		else if (a == "-h" || a == "--help") { usage(); return 0; }
 		else if (a == "--version") { std::printf("%s\n", kVersionString); return 0; }
 		else { std::fprintf(stderr, "atmos-server: unknown option %s (--help)\n", a.c_str()); return 2; }
@@ -1569,8 +2262,21 @@ int main(int argc, char **argv)
 		                in_limit(kLimCompress, cfg.compress, e);
 		if (!ok) { std::fprintf(stderr, "atmos-server: --%s\n", e.c_str()); return 2; }
 	}
-	if (cfg.web_port < 0 || cfg.web_port > 65535) { std::fprintf(stderr, "--web-port must be 0-65535\n"); return 2; }
-	if (cfg.web_token.empty()) { const char *t = std::getenv("ATMOS_WEB_TOKEN"); if (t) cfg.web_token = t; }
+	if (cfg.port < 0 || cfg.port > 65535) { std::fprintf(stderr, "--port must be 0-65535\n"); return 2; }
+	if (!(cfg.station_grace_s >= 0 && cfg.station_grace_s <= 86400)) { std::fprintf(stderr, "--station-grace must be 0-86400 s\n"); return 2; }
+	auto env = [](const char *n, std::string &v) { const char *t = std::getenv(n); if (v.empty() && t) v = t; };
+	env("ATMOS_WEB_TOKEN", cfg.web_token);
+	env("ATMOS_WEB_USER", cfg.web_user);
+	env("ATMOS_WEB_PASSWORD", cfg.web_password);
+	env("ATMOS_STATION_PASSWORD", cfg.station_password);
+	if (!web_password_file.empty()) {
+		std::string pw;
+		if (!atmos::swpc::read_file(web_password_file, pw)) { std::fprintf(stderr, "atmos-server: cannot read --web-password-file %s\n", web_password_file.c_str()); return 2; }
+		while (!pw.empty() && (pw.back() == '\n' || pw.back() == '\r')) pw.pop_back();
+		cfg.web_password = pw;
+	}
+	if (cfg.web_user.empty() != cfg.web_password.empty()) { std::fprintf(stderr, "atmos-server: a login needs both --web-user and --web-password (or ATMOS_WEB_USER and ATMOS_WEB_PASSWORD)\n"); return 2; }
+	if (cfg.web_user.find(':') != std::string::npos) { std::fprintf(stderr, "atmos-server: --web-user cannot contain ':'\n"); return 2; }
 	if (cfg.start_now) cfg.start_utc = wall_utc();
 	if (cfg.cache_dir.empty()) {
 		const char *x = std::getenv("XDG_CACHE_HOME"), *h = std::getenv("HOME");
@@ -1580,13 +2286,20 @@ int main(int argc, char **argv)
 	if (cfg.threads <= 0) cfg.threads = std::max(1, int(std::thread::hardware_concurrency()) - 1);
 	if (cfg.bench > 0) { if (cfg.bench < 2) cfg.bench = 2; return run_bench(cfg); }
 
+	Shared sh;
+	if (!state_path.empty()) {
+		sh.state.path = state_path;
+		restore_state(cfg, sh.state);
+		if (cfg.start_now) cfg.start_utc = wall_utc();
+	}
+	sh.centre_khz = cfg.khz;
+
 	std::signal(SIGPIPE, SIG_IGN);
 	struct sigaction sa{};
 	sa.sa_handler = [](int) { g_stop = true; };
 	sigaction(SIGINT, &sa, nullptr);
 	sigaction(SIGTERM, &sa, nullptr);
 
-	Shared sh;
 	{
 		Settings &s = sh.set;
 		s.wx_swpc = cfg.wx_swpc;
@@ -1599,51 +2312,38 @@ int main(int argc, char **argv)
 	// fetched values next to the manual ones
 	load_swpc(cfg, sh, cfg.wx_swpc, false);
 
-	// listen
-	addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE | AI_NUMERICHOST;
-	addrinfo *res = nullptr;
-	if (::getaddrinfo(cfg.bind.c_str(), std::to_string(cfg.port).c_str(), &hints, &res) != 0 || !res) { std::fprintf(stderr, "bad --bind address %s\n", cfg.bind.c_str()); return 2; }
-	const int lfd = ::socket(res->ai_family, SOCK_STREAM, 0);
-	int one = 1; ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-	if (lfd < 0 || ::bind(lfd, res->ai_addr, res->ai_addrlen) != 0 || ::listen(lfd, 16) != 0) {
-		std::fprintf(stderr, "listen on %s:%d: %s\n", cfg.bind.c_str(), cfg.port, std::strerror(errno)); return 1;
-	}
-	::freeaddrinfo(res);
-	sockaddr_storage ss{}; socklen_t sl = sizeof ss;
-	::getsockname(lfd, reinterpret_cast<sockaddr *>(&ss), &sl);
-	const int port = ss.ss_family == AF_INET ? ntohs(reinterpret_cast<sockaddr_in *>(&ss)->sin_port) : ntohs(reinterpret_cast<sockaddr_in6 *>(&ss)->sin6_port);
+	// ONE listener: the page, the REST API and the stations' audio WebSockets
+	if (::pipe(sh.wake) != 0) { std::perror("pipe"); return 1; }
+	for (int fd : sh.wake) ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+	int port = 0;
+	std::string lerr;
+	const int lfd = atmos::http::listen_tcp(cfg.bind, cfg.port, &port, lerr);
+	if (lfd < 0) { std::fprintf(stderr, "atmos-server: cannot listen on %s:%d: %s (--bind ADDR, --port N)\n", cfg.bind.c_str(), cfg.port, lerr.c_str()); return 1; }
 	std::printf("listening %s %d\n", cfg.bind.c_str(), port);
-	int wfd = -1, wport = 0;
-	if (cfg.web) {
-		std::string err;
-		wfd = atmos::http::listen_tcp(cfg.web_bind, cfg.web_port, &wport, err);
-		if (wfd < 0) {
-			std::fprintf(stderr, "atmos-server: web page: cannot listen on %s:%d: %s (--web-port N, --web-bind ADDR, or --no-web)\n",
-			             cfg.web_bind.c_str(), cfg.web_port, err.c_str());
-			return 1;
-		}
-		std::printf("web %s %d\n", cfg.web_bind.c_str(), wport);
-	}
 	std::fflush(stdout);
 	logf("%s: %.1f kHz, simulated UTC %s (x%g), %d stations max, %d DSP threads, block %d, noise %.0f dBFS, fading %s, listening on %s:%d",
 	     kVersionString, cfg.khz, utc_string(cfg.start_utc).c_str(), cfg.compress, cfg.max_stations, cfg.threads + 1, cfg.block, cfg.noise_dbfs,
 	     cfg.fading ? "on" : "off", cfg.bind.c_str(), port);
-
-	if (cfg.web)
-		logf("web page on http://%s:%d/ (%s)", cfg.web_bind.c_str(), wport,
-		     cfg.web_token.empty() ? "NO TOKEN: anyone who can reach this port can change the band; --web-token sets one"
-		                           : "changes need the --web-token");
-
-	std::thread io([&] { io_thread(lfd, cfg, sh); });
-	std::thread wx([&] { wx_thread(cfg, sh); });
-	Web web{cfg, sh, wall_utc()};
-	std::thread wt;
+	logf("stations: POST http://%s:%d/api/stations, audio on ws://%s:%d/ws/stations/{id} (%s; a station with no audio connection for %g s is removed)",
+	     cfg.bind.c_str(), port, cfg.bind.c_str(), port, cfg.station_password.empty() ? "registration open" : "registration needs the station password",
+	     cfg.station_grace_s);
 	if (cfg.web) {
-		auto wlog = [](const std::string &m) { logf("%s", m.c_str()); };
-		wt = std::thread([&, wlog] {
-			atmos::http::serve(wfd, [&](const atmos::http::Request &rq) { return web.handle(rq); }, atmos::http::Options(), g_stop, wlog);
-		});
-	}
+		std::string a;
+		if (!cfg.web_user.empty()) a = std::string("login '") + cfg.web_user + "' (HTTP Basic)" + (cfg.web_token.empty() ? "" : " or the token") +
+		                               (cfg.web_public_reads ? " for changes; the page and reads are open" : " for the page, reads and changes");
+		else if (!cfg.web_token.empty()) a = "changes need the --web-token; the page and reads are open";
+		else a = "NO AUTHENTICATION: anyone who can reach this port can change the band (--web-user/--web-password or --web-token)";
+		logf("web page on http://%s:%d/ (%s)", cfg.bind.c_str(), port, a.c_str());
+		if (admin_on_cfg(cfg)) logf("note: plain HTTP sends the password and token readable on the wire; put a TLS proxy in front before exposing this port");
+	} else logf("web page and admin API off (--no-web); the station endpoints stay on");
+
+	std::thread io([&] { io_thread(cfg, sh); });
+	std::thread wx([&] { wx_thread(cfg, sh); });
+	Web web{cfg, sh, wall_utc(), {}, {}, false, Json()};
+	auto wlog = [](const std::string &m) { logf("%s", m.c_str()); };
+	std::thread wt([&, wlog] {
+		atmos::http::serve(lfd, [&](const atmos::http::Request &rq) { return web.handle(rq); }, atmos::http::Options(), g_stop, wlog);
+	});
 
 	Mixer mx(cfg, sh, cfg.threads);
 	const auto period = std::chrono::nanoseconds(long(1e9 * cfg.block / fs()));
@@ -1665,15 +2365,11 @@ int main(int argc, char **argv)
 		}
 	}
 	logf("shutting down");
-	{
-		std::lock_guard<std::mutex> lk(sh.reg_mu);
-		for (auto &c : sh.registry) { std::vector<uint8_t> b; proto::frame(b, proto::BYE, nullptr, 0); c->send(b, 1u << 22); }
-	}
-	io.join();
+	sh.wake_io();
+	io.join();   // closes every audio WebSocket with 1001 "server shutting down"
 	sh.wx_cv.notify_all();
 	wx.join();
-	if (wt.joinable()) wt.join();
-	if (wfd >= 0) ::close(wfd);
+	wt.join();
 	::close(lfd);
 	return 0;
 }

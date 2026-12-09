@@ -181,13 +181,18 @@ night at solar minimum, 10 m closed at night, 20 m DX in the daytime window) and
 long DX. Nothing in it touches the network. Full description, sources, decisions and the sanity check:
 [`docs/propagation.md`](docs/propagation.md).
 
-## The atmos server (flavor 2, work in progress)
+## The atmos server (work in progress)
 
 `atmos-server` (`server/`) simulates **one 3 kHz segment** (centre anywhere in 1000–30000 kHz) shared by
-up to 16 stations (configurable) that connect over TCP. Each station registers a call sign, a position,
-its P.372 man-made noise category and optionally its antenna and power; the server streams back, in real
-time at 9600 Hz, what its receiver hears: every other keyed station through that pair's propagation, plus
-its own fixed noise floor, static and site interference. Half duplex: a keyed station's receiver is muted.
+up to 16 stations (configurable). Each station registers a call sign, a position, its P.372 man-made noise
+category and optionally its antenna and power; the server streams back, in real time at 9600 Hz, what its
+receiver hears: every other keyed station through that pair's propagation, plus its own fixed noise floor,
+static and site interference. Half duplex: a keyed station's receiver is muted.
+
+**One port, 8080, for everything** (all interfaces by default; `--port`, `--bind`): the web page, the REST
+API, and each station's audio over a WebSocket. Stations register and change their settings over REST
+(`POST /api/stations`, `PATCH /api/stations/{id}`); the WebSocket carries only the audio and a few
+server-pushed events.
 
 ```
 cd server && make && cd ../examples && make atmos-client
@@ -195,36 +200,46 @@ cd server && make && cd ../examples && make atmos-client
 ../server/atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2   # or by hand
 ./atmos-client --call W0AAA --lat 39.74 --lon -104.99 --tone 1000 --tx-at 2 --tx-len 3 --duration 8
 ./atmos-client --call K0BBB --lat 39.1 --lon -94.58 --record kc.wav --duration 8 --status
+./atmos-client --server ws://atmos.example.org:8080 ...          # another machine
 ```
 
-A client is a few lines with `include/atmos/client.hpp` (lockstep: answer each 20 ms RX block with one TX
-block). The protocol (framed TCP, JSON registration and status, S16LE audio), the level conventions, the
-space-weather sources and fallback, the measured CPU cost (~0.7 % of a core per pair direction here; the
-default cap of 16 needs ~1.7 cores even with every station keyed) and what is untested are in
-[`docs/server.md`](docs/server.md). The stations' protocol has no authentication: bind it to loopback or a
-LAN address only.
+A client is a few lines with `include/atmos/client.hpp` (Linux and Windows; lockstep: answer each 20 ms RX
+block with one TX block), and it **reconnects by itself** after any disconnect: a frequency change, a band
+restart, the server restarting, the network dropping (back-off 0.5 s doubling to 10 s, jittered; it
+re-registers with the same settings when the server has forgotten the station, and tells the application
+why and on what frequency). `atmos-client` and atmos-radio use it.
 
-**Web page (port 8080).** The server also serves a dark-themed instrument panel at
-`http://<host>:8080/` (all interfaces by default; `--web-port N`, `--web-bind ADDR`, `--no-web`). It shows,
-live, the centre frequency, the simulated UTC and clock rate, the space weather in use (SFI, Kp, R12) and
-where each value came from (SWPC live, SWPC cache and its age, manual, default), the ionosphere (foF2,
-foE, hmF2, foEs, MUF(3000), and which are overridden), sporadic E, every connected station (keyed ones
-highlighted) and the predicted SNR of every path. From it you can switch the space weather between SWPC
-and manual, set SFI/Kp/R12, set or clear each ionosphere override, turn random sporadic E on or off, jump
-the simulated clock or send it back to now, change its rate, and pull live values from SWPC. Changes take
-effect at once (every path is recomputed). The centre frequency is shown but cannot be changed while
-running: stations read it once, when they connect. Behind the page is a small JSON API (`GET /api/state`,
-`POST /api/settings`, `POST /api/swpc/refresh`), documented in `docs/server.md`.
+- **[`docs/api.md`](docs/api.md)** — the REST API: every endpoint, the authentication switches, status
+  codes, rate limits, and the warnings for the two disruptive endpoints (frequency change, band restart).
+- **[`docs/server.md`](docs/server.md)** — the server: options, levels, space weather, the audio WebSocket
+  (frames, events, close codes, reconnect advice), threads, the measured CPU cost (~0.7 % of a core per pair
+  direction here; the default cap of 16 needs ~1.7 cores even with every station keyed), what is untested.
+- **[`examples/python/`](examples/python/README.md)** — Python examples (standard library only): state,
+  space weather, clock, frequency change, live watch, and a whole station over the WebSocket.
 
-**Security:** without `--web-token SECRET` (or `$ATMOS_WEB_TOKEN`), **anyone who can reach port 8080 can
-change the band.** With a token, every change needs `Authorization: Bearer SECRET` (the page asks once and
-keeps it in the browser's local storage); reading stays open. It is plain HTTP: the token crosses the
-network in the clear, so put a TLS proxy in front before exposing the page beyond a trusted LAN.
+**Web page.** `http://<host>:8080/` is a dark-themed instrument panel. It shows, live, the centre
+frequency, the simulated UTC and clock rate, the space weather in use (SFI, Kp, R12) and where each value
+came from (SWPC live, SWPC cache and its age, manual, default), the ionosphere (foF2, foE, hmF2, foEs,
+MUF(3000), and which are overridden), sporadic E, every station (keyed ones highlighted, reconnecting ones
+dimmed) and the predicted SNR of every path. From it you can switch the space weather between SWPC and
+manual, set SFI/Kp/R12, set or clear each ionosphere override, turn random sporadic E on or off, jump the
+simulated clock or send it back to now, change its rate, pull live values from SWPC, **change the
+frequency** and **restart the band**. Those last two disconnect every station (atmos 2.x clients come
+back by themselves within a second or two), so the page asks for a confirmation that names them first.
+With `--state FILE` the changes survive a restart (the container does this by default).
+
+**Security: all authentication is off by default** — anyone who can reach port 8080 can change the band
+and register stations; the page and the startup log say so. Switches: `--web-user`/`--web-password` (or
+`$ATMOS_WEB_USER`/`$ATMOS_WEB_PASSWORD`, `--web-password-file`), an HTTP Basic login for the page and the
+admin API, which by default also covers reads (`--web-public-reads` to open them); `--web-token`
+(`$ATMOS_WEB_TOKEN`), an admin token for scripts; `--station-password` (`$ATMOS_STATION_PASSWORD`) to
+restrict who can register. It is plain HTTP: passwords and tokens cross the network readable, so put a TLS
+proxy in front before exposing the port beyond a trusted LAN.
 
 A `Containerfile` in the repository root builds the server into an image (`podman build -t atmos-server
--f Containerfile .`; `podman run -d -p 7373:7373 -p 8080:8080 -v atmos-cache:/state atmos-server`). By default the
-container models 14300 kHz as it is right now (`--now`); give other server options after the image
-name to change that.
+-f Containerfile .`; `podman run -d -p 8080:8080 -v atmos-state:/state atmos-server`). By default the
+container models 14300 kHz as it is right now (`--now`) and saves page/API changes in
+`/state/settings.json`; give other server options after the image name to change that.
 
 ### Demo: a simulated 40 m NVIS net, with voices (`examples/nvis-net/`)
 
@@ -248,7 +263,7 @@ cd examples/nvis-net
   NVIS around 09:00 and closes it around 17:00 local, which is why the default is 10:00.
 - **The listener** is `listen.sh`, a receive-only station (call `N0CALL`, Franktown by default) that plays
   what it hears through PipeWire, PulseAudio or ALSA. It also works on its own against any atmos server:
-  `./listen.sh --host atmos.example.org --port 7373 --lat 39.74 --lon -104.99 --noise business`.
+  `./listen.sh --host atmos.example.org --port 8080 --lat 39.74 --lon -104.99 --noise business`.
 - **Your own net:** the stations and the script are a text file (`douglas-county.net`: one `STATION|...`
   line per station, then one line per transmission). Pass yours with `--net FILE`.
 - **The voices** are not processed by a radio model: each station's speech goes into the segment
@@ -379,6 +394,43 @@ Still to do before a standalone public release:
 
 ## Changes
 
+- **2.0.0 (2026-12-09)** — **Breaking: a new station protocol, on one port.** atmos-server now listens on
+  one port, **8080** (all interfaces by default; `--port`, `--bind`), for the web page, a REST API and the
+  stations' audio. The framed TCP protocol on 7373 (protocol 1) is **retired**: stations register over REST
+  (`POST /api/stations` → id, session token, `ws_url`), change their power, antenna, position, noise
+  category or keying with `PATCH /api/stations/{id}` (applied at the next tick), and carry their audio over a
+  WebSocket (RFC 6455, written from scratch in `include/atmos/ws.hpp`; binary S16LE frames both ways in
+  lockstep, server-pushed `welcome` / `status` / `closing` events, close codes 4000–4005). A station whose
+  audio connection stays closed for 30 s (`--station-grace`) is removed; within that a reconnecting client
+  keeps its id. A slow reader is dropped, never waited for. Clients of 0.x/1.x cannot connect.
+  - **The frequency is live**: `POST /api/frequency {"khz", "confirm": true}` moves the band (409 without
+    `confirm`, naming who would be cut off); every audio connection closes with 4001, registrations are kept,
+    clients reconnect and read the new centre. `POST /api/restart {"confirm": true}` restarts the band (every
+    registration dropped, 4002). One band restart per 3 s (429). The page has both, behind a confirmation
+    step that names the stations.
+  - **`--state FILE`** saves what the page/API changes (frequency, propagation, clock) atomically and
+    restores it at startup over the command line, logging what came from the file. The container uses
+    `--state /state/settings.json`.
+  - **Authentication, all off by default:** an HTTP Basic login (`--web-user`/`--web-password`,
+    `$ATMOS_WEB_USER`/`$ATMOS_WEB_PASSWORD`, `--web-password-file`) for the page and the admin API, covering
+    reads too unless `--web-public-reads`; the bearer token (`--web-token`) kept as an alternative for
+    scripts; `--station-password` for registering. Constant-time comparisons. The page has a sign-in box
+    (session storage only) and warns about plain HTTP.
+  - **The client library reconnects by itself** after any disconnect (0.5 s doubling to 10 s, jittered;
+    re-registers when the station is gone; reports the reason and the new frequency through `on_event` and
+    `state_text()`), speaks REST + WebSocket with a small built-in HTTP client, and still builds on Windows.
+    `atmos-client --server ws://host:8080` (also `host:port`), reconnects by default, `--no-reconnect` to
+    exit instead. `nvis-net.sh` gives each over `--no-reconnect` and a watchdog so a dropped over cannot
+    hang the net.
+  - **Docs and examples:** `docs/api.md` (new: every endpoint, auth, status codes, rate limits, warnings);
+    `docs/server.md` describes the audio WebSocket; `examples/python/` (new, stdlib only): state summary,
+    space weather, clock, frequency change, live watch, a station over the WebSocket (`atmos_station.py`),
+    and the reusable `atmos_api.py` with a one-file WebSocket client.
+  - Tests: `server_test` over the WebSocket; `web_test` rewritten (stations, WebSocket handshake and hostile
+    frames, a stalled client, frequency change and band restart with automatic reconnect, a server killed and
+    restarted, `--state`, every auth switch); `python_examples_test.py` added to `make test`.
+  - Every source file carries an SPDX header and a copyright line. (0.4.0 was never released; its work is
+    part of this release.)
 - **0.3.0 (2026-12-09)** — atmos-server serves a web page and JSON API on port 8080 (all interfaces; `--web-port`,
   `--web-bind`, `--no-web`): live state, and runtime changes to the space-weather source and values, the
   ionosphere overrides, sporadic E and the simulated clock (jump, back to now, rate), plus "pull live values
@@ -420,6 +472,11 @@ generalization of that tool.
 ## License
 
 GPL-3.0-or-later. See [`LICENSE`](LICENSE). Every source file carries an SPDX
-`GPL-3.0-or-later` header.
+`GPL-3.0-or-later` header and a copyright line.
+
+Third-party pieces: none are bundled. atmos-server links **libcurl** dynamically (curl licence, MIT-style,
+GPL-compatible) for the SWPC fetch; the SWPC data is a U.S. Government work fetched at run time. The NVIS-net
+demo uses **espeak-ng** (GPL-3) or downloads **Piper** and a voice model at the user's request
+(`--install-piper`); nothing of either is in this repository.
 
 Copyright (C) 2026 Jeff Francis, N0GQ.

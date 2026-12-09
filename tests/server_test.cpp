@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jeff Francis, N0GQ
 //
-// server_test — end-to-end test of atmos-server (flavor 2, stage 2) on the loopback interface. Starts the
-// server binary (../server/atmos-server) on 127.0.0.1 with an ephemeral port, connects four stations
-// through the client library, and checks what each one hears:
+// server_test — end-to-end test of atmos-server on the loopback interface. Starts the server binary
+// (../server/atmos-server) on 127.0.0.1 with an ephemeral port, connects four stations through the client
+// library (REST registration + audio WebSocket), and checks what each one hears:
 //
 //   Run 1 (levels; --no-fading, no site interference, rural noise everywhere), 14300 kHz, 2026-12-06 18:00Z,
 //   SFI 120, Kp 2, no sporadic-E. W0AAA (Denver) sends a full-power 1 kHz tone for 3 s.
@@ -58,7 +58,7 @@ struct Server {
 			::dup2(pfd[1], 1);
 			::close(pfd[0]); ::close(pfd[1]);
 			if (!std::getenv("SERVER_TEST_VERBOSE")) { const int dn = ::open("/dev/null", O_WRONLY); if (dn >= 0) ::dup2(dn, 2); }
-			std::vector<std::string> args = {"../server/atmos-server", "--bind", "127.0.0.1", "--port", "0", "--threads", "1", "--no-web"};
+			std::vector<std::string> args = {"../server/atmos-server", "--bind", "127.0.0.1", "--port", "0", "--threads", "1", "--no-web", "--status-every", "1"};
 			args.insert(args.end(), extra.begin(), extra.end());
 			std::vector<char *> av;
 			for (auto &a : args) av.push_back(const_cast<char *>(a.c_str()));
@@ -119,7 +119,6 @@ static void run_station(Station &s, std::atomic<long> &base, long end)
 			keyed = true;
 		}
 		s.cl.send_audio(tx.data(), tx.size(), keyed);
-		if (b >= 0 && long(seq) == b + end - 5) s.cl.request_status();
 		if (b >= 0 && long(seq) >= b + end) break;
 	}
 	s.status = s.cl.last_status();

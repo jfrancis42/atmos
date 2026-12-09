@@ -1,18 +1,21 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jeff Francis, N0GQ
 # listen.sh — a listening station on an atmos server: what it hears goes to your speakers (or a WAV).
 #
 # It registers with the server like any station (call sign, position, local noise, antenna), so you hear
 # the band as it sounds at that place. It never transmits.
 #
 #   ./listen.sh                                  N0CALL in Franktown, Colorado, on 127.0.0.1:7374
-#   ./listen.sh --lat 39.74 --lon -104.99 --noise business --host atmos.example.org --port 7373
+#   ./listen.sh --lat 39.74 --lon -104.99 --noise business --host atmos.example.org --port 8080
 #   ./listen.sh --record net.wav                 to a file instead of the speakers (Ctrl-C ends it)
 #
 # Options: --call CALL (default N0CALL)  --lat D --lon D (default 39.39 -104.75)
 #          --noise business|residential|rural|quiet (default rural)  --antenna TYPE[,H] (default dipole,10)
 #          --host H --port N (default 127.0.0.1 7374)  --duration S (default 0 = until stopped)
 #          --record FILE.wav (no sound card needed; needs sox)  --player CMD (default: pw-play, paplay or aplay)
+#
+# It reconnects by itself if the connection drops (also after a frequency change on the server).
 #
 # Needs: atmos-client (built from ../ on first run: g++, make) and, to play live, one of pw-play
 # (PipeWire), paplay (PulseAudio) or aplay (ALSA, alsa-utils).

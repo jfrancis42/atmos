@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later
+     Copyright (C) 2026 Jeff Francis, N0GQ
      atmos-server's web page. Self-contained (no external fonts, scripts or images) and embedded in the
      binary at build time (server/Makefile turns it into web_ui.inc). It polls GET /api/state once a second
      and sends changes to POST /api/settings and POST /api/swpc/refresh (docs/server.md). -->
@@ -137,6 +138,10 @@ td { padding: 9px 10px; border-bottom: 1px solid #1a2433; white-space: nowrap; }
 td.num, th.num { text-align: right; font-family: var(--mono); }
 tr.keyed td { background: rgba(255, 93, 108, .08); }
 tr.keyed td:first-child { box-shadow: inset 3px 0 0 var(--red); }
+tr.off td { opacity: .55; }
+.badge.b-off { background: rgba(160, 170, 190, .15); color: var(--muted, #8b95a7); }
+#modal input { width: 100%; margin: 4px 0; }
+.plainwarn { color: var(--amber, #f3b54a); font-size: 12.5px; }
 .call { font: 700 14.5px var(--mono); letter-spacing: .5px; }
 .sub2 { color: var(--dim); font-size: 12px; }
 .empty { color: var(--muted); text-align: center; padding: 26px 10px; border: 1px dashed var(--line2); border-radius: 12px; }
@@ -154,6 +159,26 @@ table.matrix th.rowh { text-align: right; }
 .cell.live { box-shadow: 0 0 0 2px var(--red), 0 0 14px rgba(255, 93, 108, .5); }
 .legend { display: flex; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-top: 10px; align-items: center; }
 .legend span.sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 5px; }
+
+/* disruptive actions: the danger dialog */
+.actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; position: relative; z-index: 1; }
+.btn.danger { background: linear-gradient(180deg, #c8384a, #9e2535); border-color: #e0596a; color: #fff; }
+.btn.danger:hover { background: linear-gradient(180deg, #d84457, #ae2d3e); }
+.btn.warnline { border-color: #6d4a1a; color: #ffd27a; background: #22190b; }
+.btn.warnline:hover { background: #2d210e; border-color: #8d6122; }
+#danger { position: fixed; inset: 0; background: rgba(3, 6, 10, .75); display: none; align-items: center; justify-content: center; z-index: 55; padding: 16px; }
+#danger.on { display: flex; }
+#danger .box { background: var(--panel); border: 1px solid #5a2630; border-radius: 16px; padding: 22px; width: min(500px, 100%);
+               box-shadow: 0 0 0 1px rgba(255, 93, 108, .08), 0 24px 70px rgba(0,0,0,.65); max-height: calc(100vh - 32px); overflow: auto; }
+#danger h3 { margin: 0 0 10px; display: flex; align-items: center; gap: 10px; font-size: 18px; }
+.warnbox { background: #2a1015; border: 1px solid #6b2532; border-left: 4px solid var(--red); border-radius: 10px; padding: 11px 13px;
+           color: #ffc9cf; font-size: 13.5px; margin-bottom: 14px; }
+.warnbox b { color: #fff; }
+.warnbox .calls { margin-top: 6px; font: 600 12.5px var(--mono); color: #ffdfe2; word-break: break-word; }
+.ack { display: flex; gap: 10px; align-items: flex-start; font-size: 13.5px; color: var(--text); margin-top: 14px; cursor: pointer; }
+.ack input { margin-top: 3px; accent-color: var(--red); width: 16px; height: 16px; }
+.bandchips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.restartnote { font-size: 12px; color: var(--muted); margin-top: 6px; position: relative; z-index: 1; }
 
 footer { margin-top: 18px; color: var(--dim); font-size: 12.5px; display: flex; gap: 16px; flex-wrap: wrap; }
 footer b { color: var(--muted); font-weight: 600; }
@@ -197,7 +222,12 @@ footer b { color: var(--muted); font-weight: 600; }
 	<div class="readout">
 		<div class="label">Segment centre</div>
 		<div class="big" id="freq">—<small>kHz</small></div>
-		<div class="meta"><span id="seg">—</span><span class="lock" title="Stations read the centre frequency once, when they connect; restart the server with --khz to change it.">🔒 fixed while running</span></div>
+		<div class="meta"><span id="seg">—</span></div>
+		<div class="actions">
+			<button class="btn warnline" id="freqbtn" title="Moves the whole simulated segment; every station is disconnected and has to reconnect">Change frequency…</button>
+			<button class="btn ghost" id="restartbtn" title="Drops every station and resets every path, at the current settings">Restart band…</button>
+		</div>
+		<div class="restartnote" id="restartnote"></div>
 		<svg class="spark" viewBox="0 0 260 90" preserveAspectRatio="none"><path d="M0 60 C 20 60, 25 20, 45 20 S 70 80, 90 80 S 115 10, 135 10 S 160 70, 180 70 S 205 30, 225 30 S 250 55, 260 55" fill="none" stroke="#4cc9f0" stroke-width="2"/></svg>
 	</div>
 	<div class="readout">
@@ -277,21 +307,44 @@ footer b { color: var(--muted); font-weight: 600; }
 <footer id="foot"></footer>
 </div>
 
+<div id="danger" role="dialog" aria-modal="true" aria-labelledby="dtitle"><div class="box">
+	<h3 id="dtitle"><span style="color:var(--red)">⚠</span><span id="dtitletext">Change frequency</span></h3>
+	<div class="warnbox" id="dwarn"></div>
+	<div id="dfreq">
+		<div class="field"><label for="in-khz">New centre frequency (kHz, 1000–30000)</label>
+			<input type="number" id="in-khz" min="1000" max="30000" step="0.1"></div>
+		<div class="bandchips" id="bandchips"></div>
+	</div>
+	<label class="ack"><input type="checkbox" id="dack"><span id="dacktext"></span></label>
+	<div class="row" style="justify-content:flex-end; margin-top:16px">
+		<button class="btn ghost" id="dcancel">Cancel</button>
+		<button class="btn danger" id="dgo" disabled>…</button>
+	</div>
+</div></div>
+
 <div id="toasts"></div>
 <div id="modal"><div class="box">
-	<h3>Token required</h3>
-	<p>This server only accepts changes with its token (<code>--web-token</code>). It is kept in this browser's local storage.</p>
-	<input type="password" id="tokin" placeholder="token" autocomplete="current-password">
+	<h3>Sign in</h3>
+	<p id="loginwhy">This server only accepts changes from its administrator.</p>
+	<div id="loginup">
+		<input type="text" id="userin" placeholder="user name" autocomplete="username">
+		<input type="password" id="passin" placeholder="password" autocomplete="current-password">
+	</div>
+	<div id="logintok"><input type="password" id="tokin" placeholder="token (--web-token)" autocomplete="off"></div>
+	<p class="plainwarn" id="plainwarn">⚠ This page is plain HTTP: the password crosses the network readable by anyone on the path. Use it only on a network you trust, or put a TLS proxy in front.</p>
+	<p class="sub2">Kept in this browser tab only (session storage) until you sign out or close the tab.</p>
 	<div class="row" style="justify-content:flex-end">
 		<button class="btn ghost" id="tokcancel">Cancel</button>
-		<button class="btn primary" id="tokok">Save</button>
+		<button class="btn primary" id="tokok">Sign in</button>
 	</div>
 </div></div>
 
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const TOKKEY = "atmos.webToken";
+const AUTHKEY = "atmos.auth";   // the Authorization header value, this tab only (sessionStorage)
+localStorage.removeItem("atmos.webToken");   // 0.3/0.4 kept the token in local storage: no longer
+const authHeader = () => sessionStorage.getItem(AUTHKEY);
 let S = null;            // last /api/state
 let fetchedAt = 0;       // performance.now() when S arrived
 let online = false;
@@ -341,32 +394,45 @@ function markDirty(e) { if (e.target.matches("input[type=number], #in-utc")) e.t
 document.addEventListener("input", markDirty);
 function clean(...els) { els.forEach((e) => e.classList.remove("dirty")); }
 
-// ---- token modal
-function askToken() {
+// ---- sign-in modal (a login and/or a token, as the server is set up)
+function askCreds(why) {
 	return new Promise((resolve) => {
+		const au = (S && S.auth) || { login: false, token: true };
+		$("loginup").style.display = au.login ? "" : "none";
+		$("logintok").style.display = au.token ? "" : "none";
+		$("tokin").placeholder = au.login ? "or the token (--web-token)" : "token (--web-token)";
+		$("plainwarn").style.display = location.protocol === "http:" ? "" : "none";
+		$("loginwhy").textContent = why || "This server only accepts changes from its administrator.";
 		$("modal").classList.add("on");
-		$("tokin").value = "";
-		setTimeout(() => $("tokin").focus(), 30);
-		const done = (v) => { $("modal").classList.remove("on"); $("tokok").onclick = $("tokcancel").onclick = $("tokin").onkeydown = null; resolve(v); };
-		$("tokok").onclick = () => done($("tokin").value.trim());
-		$("tokcancel").onclick = () => done(null);
-		$("tokin").onkeydown = (e) => { if (e.key === "Enter") done($("tokin").value.trim()); if (e.key === "Escape") done(null); };
+		$("userin").value = $("passin").value = $("tokin").value = "";
+		setTimeout(() => (au.login ? $("userin") : $("tokin")).focus(), 30);
+		const done = (ok) => {
+			$("modal").classList.remove("on");
+			$("tokok").onclick = $("tokcancel").onclick = $("modal").onkeydown = null;
+			if (!ok) return resolve(null);
+			const u = $("userin").value, p = $("passin").value, t = $("tokin").value.trim();
+			if (au.login && u) return resolve("Basic " + btoa(unescape(encodeURIComponent(u + ":" + p))));
+			resolve(t ? "Bearer " + t : null);
+		};
+		$("tokok").onclick = () => done(true);
+		$("tokcancel").onclick = () => done(false);
+		$("modal").onkeydown = (e) => { if (e.key === "Enter") done(true); if (e.key === "Escape") done(false); };
 	});
 }
 
 async function post(path, body) {
 	for (let attempt = 0; attempt < 2; attempt++) {
-		const h = { "Content-Type": "application/json" };
-		const tok = localStorage.getItem(TOKKEY);
-		if (tok) h.Authorization = "Bearer " + tok;
+		const h = { "Content-Type": "application/json", "X-Atmos-UI": "1" };
+		const a = authHeader();
+		if (a) h.Authorization = a;
 		let r;
 		try { r = await fetch(path, { method: "POST", headers: h, body: JSON.stringify(body || {}) }); }
 		catch (e) { toast("Server unreachable: " + e.message, "err"); return null; }
 		if (r.status === 401) {
-			if (tok) toast("The saved token was refused", "err");
-			const t = await askToken();
-			if (!t) return null;
-			localStorage.setItem(TOKKEY, t);
+			if (a) { toast("Those credentials were refused", "err"); sessionStorage.removeItem(AUTHKEY); }
+			const c = await askCreds();
+			if (!c) return null;
+			sessionStorage.setItem(AUTHKEY, c);
 			renderAuth();
 			continue;
 		}
@@ -420,8 +486,9 @@ $("chips").addEventListener("click", async (e) => {
 	if (r && (await post("/api/settings", { compress: Number(r) }))) { clean($("in-comp")); toast("Clock rate ×" + r, "ok"); }
 });
 $("authpill").addEventListener("click", async () => {
-	if (localStorage.getItem(TOKKEY)) { if (confirm("Forget the saved token in this browser?")) localStorage.removeItem(TOKKEY); }
-	else { const t = await askToken(); if (t) localStorage.setItem(TOKKEY, t); }
+	if (!S || !S.auth_required) return;
+	if (authHeader()) { if (confirm("Sign out in this tab?")) sessionStorage.removeItem(AUTHKEY); }
+	else { const c = await askCreds("Sign in to change the band."); if (c) sessionStorage.setItem(AUTHKEY, c); }
 	renderAuth();
 });
 
@@ -452,13 +519,78 @@ $("iono").addEventListener("click", async (e) => {
 	}
 });
 
+// ---- disruptive actions: change frequency / restart band (confirmation dialog with the live station count)
+const BANDS = [[1900, "160 m"], [3700, "80 m"], [5357, "60 m"], [7200, "40 m"], [10130, "30 m"], [14300, "20 m"],
+               [18130, "17 m"], [21300, "15 m"], [24950, "12 m"], [28400, "10 m"]];
+$("bandchips").innerHTML = BANDS.map(([k, n]) => `<button class="chip" data-k="${k}" title="${k} kHz">${n}</button>`).join("");
+$("bandchips").addEventListener("click", (e) => { const k = e.target.dataset && e.target.dataset.k; if (k) { $("in-khz").value = k; dangerUpdate(); } });
+let dangerMode = null;   // "frequency" | "restart" | null
+function onAir() { return S ? S.stations.map((s) => s.call) : []; }
+function dangerUpdate() {
+	if (!dangerMode || !S) return;
+	const calls = onAir(), n = calls.length, who = n === 1 ? "1 station" : n + " stations";
+	const list = n ? `<div class="calls">${calls.map(esc).join(" · ")}</div>` : "";
+	const nk = Number($("in-khz").value), valid = dangerMode === "restart" || (nk >= 1000 && nk <= 30000);
+	const same = dangerMode === "frequency" && valid && Math.abs(nk - S.centre_khz) < 0.05;
+	if (dangerMode === "frequency") {
+		$("dwarn").innerHTML = `Changing the frequency <b>disconnects every station (${who} on the band now)</b>; they must reconnect to join at the new frequency. ` +
+			"Any over in progress is cut off and every path starts again. atmos 2.x clients (atmos-radio, atmos-client) reconnect by themselves within a second or two " +
+			"and keep their registration; anything else has to reconnect on its own." + list +
+			(S.state_file ? "" : "<div style='margin-top:6px'>Not saved: this server runs without <code>--state</code>, so a server restart returns to its command-line frequency.</div>");
+		$("dacktext").textContent = n ? `I understand that ${who} will be disconnected.` : "I understand that any station joining meanwhile will be disconnected.";
+		$("dgo").textContent = same ? "Already on this frequency" : !valid ? "Enter 1000–30000 kHz" :
+			`Move to ${khz(nk)} kHz` + (n ? ` and disconnect ${who}` : "");
+	} else {
+		$("dwarn").innerHTML = `Restarting the band <b>disconnects every station (${who} on the band now)</b> and resets every path, at the current settings ` +
+			`(${khz(S.centre_khz)} kHz). <b>Every registration is dropped</b>: each station must register again. atmos 2.x clients do that by themselves; ` +
+			"anything else has to reconnect on its own." + list;
+		$("dacktext").textContent = n ? `I understand that ${who} will be disconnected.` : "I understand that any station joining meanwhile will be disconnected.";
+		$("dgo").textContent = n ? `Restart and disconnect ${who}` : "Restart the band";
+	}
+	$("dgo").disabled = !$("dack").checked || !valid || same;
+}
+function dangerOpen(mode) {
+	if (!S) return;
+	dangerMode = mode;
+	$("dtitletext").textContent = mode === "frequency" ? "Change frequency" : "Restart band";
+	$("dfreq").style.display = mode === "frequency" ? "" : "none";
+	$("in-khz").value = S.centre_khz;
+	$("dack").checked = false;
+	$("danger").classList.add("on");
+	dangerUpdate();
+	setTimeout(() => (mode === "frequency" ? $("in-khz") : $("dack")).focus(), 30);
+}
+function dangerClose() { dangerMode = null; $("danger").classList.remove("on"); }
+$("freqbtn").addEventListener("click", () => dangerOpen("frequency"));
+$("restartbtn").addEventListener("click", () => dangerOpen("restart"));
+$("dcancel").addEventListener("click", dangerClose);
+$("danger").addEventListener("click", (e) => { if (e.target.id === "danger") dangerClose(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && dangerMode) dangerClose(); });
+$("dack").addEventListener("change", dangerUpdate);
+$("in-khz").addEventListener("input", dangerUpdate);
+$("dgo").addEventListener("click", async () => {
+	const mode = dangerMode;
+	$("dgo").disabled = true;
+	const j = mode === "frequency" ? await post("/api/frequency", { khz: Number($("in-khz").value), confirm: true })
+	                               : await post("/api/restart", { confirm: true });
+	if (!j) { dangerUpdate(); return; }
+	dangerClose();
+	const d = j.disconnected || 0, who = d === 1 ? "1 station" : d + " stations";
+	toast(mode === "frequency" ? (j.changed ? `Now on ${khz(j.centre_khz)} kHz; ${who} disconnected` : "Already on that frequency")
+	                           : `Band restarted; ${who} disconnected`, "ok");
+});
+
 // ---- render
 function renderAuth() {
 	const p = $("authpill");
 	if (!S) return;
-	const have = !!localStorage.getItem(TOKKEY);
-	if (S.auth_required) { p.className = "pill good"; p.innerHTML = "🔒 changes need a token" + (have ? " · saved" : ""); }
-	else { p.className = "pill warn"; p.innerHTML = "⚠ open: anyone on the network can change the band"; }
+	const au = S.auth || {}, have = !!authHeader(), plain = location.protocol === "http:";
+	const what = au.login ? (au.reads_need_login ? "login required" : "changes need a login") : "changes need a token";
+	if (S.auth_required) {
+		p.className = "pill " + (plain ? "warn" : "good");
+		p.innerHTML = "🔒 " + what + (have ? " · signed in" : "") + (plain ? " · plain HTTP" : "");
+		p.title = (have ? "Click to sign out" : "Click to sign in") + (plain ? ". Plain HTTP: passwords and tokens cross the network readable; put a TLS proxy in front." : "");
+	} else { p.className = "pill warn"; p.innerHTML = "⚠ open: anyone on the network can change the band"; p.title = "Start the server with --web-user/--web-password (or --web-token) to protect it"; }
 }
 
 function render() {
@@ -466,6 +598,10 @@ function render() {
 	$("ver").textContent = "· v" + S.version;
 	$("freq").innerHTML = khz(S.centre_khz) + "<small>kHz</small>";
 	$("seg").textContent = "3 kHz segment " + khz(S.segment_lo_khz) + " – " + khz(S.segment_hi_khz) + " kHz";
+	const lr = S.last_restart;
+	$("restartnote").textContent = lr ? `Last band restart ${lr.utc.slice(11, 16)}Z: ` + (lr.reason === "frequency_change"
+		? `${khz(lr.from_khz)} → ${khz(lr.centre_khz)} kHz` : "same frequency") + `, ${lr.disconnected} disconnected` : "";
+	dangerUpdate();
 	renderAuth();
 
 	// clock (the 4 Hz ticker below advances it between polls)
@@ -530,7 +666,9 @@ function render() {
 	const st = S.stats;
 	$("foot").innerHTML = `<span><b>DSP load</b> ${fmt(st.load * 100, 1)} %</span><span><b>late ticks</b> ${st.late_ticks}</span>` +
 		`<span><b>stations</b> ${st.stations} / ${st.max_stations}</span><span><b>up</b> ${ago(st.uptime_s)}</span>` +
-		`<span>${esc(S.server)}</span><span>API: <a href="/api/state">/api/state</a></span>`;
+		`<span title="${esc(S.state_file ? S.state_file.path : "start the server with --state FILE to keep changes")}"><b>changes</b> ` +
+		(S.state_file ? (S.state_file.error ? `<span style="color:var(--red)">NOT saved: ${esc(S.state_file.error)}</span>` : "saved") : "not saved (no --state)") + "</span>" +
+		`<span>${esc(S.server)}</span><span>API: <a href="/api/state">/api/state</a> · docs/api.md</span>`;
 }
 
 function renderStations() {
@@ -538,14 +676,15 @@ function renderStations() {
 	$("stcount").textContent = list.length ? `${list.length} on the air · ${list.filter((s) => s.keyed).length} transmitting` : "";
 	if (!list.length) {
 		$("stations").innerHTML = '<div class="empty">No stations connected. Join with <code>atmos-client --server ' +
-			esc(location.hostname || "host") + ':7373 --call N0CALL --lat … --lon …</code> or atmos-radio.</div>';
+			esc(location.host || "host:8080") + ' --call N0CALL --lat … --lon …</code> or atmos-radio.</div>';
 		return;
 	}
 	const rows = list.map((s) => {
 		const a = s.antenna, ant = a.type + (a.type !== "isotropic" ? ` ${fmt(a.height_m, 0)} m` : "") + (a.gain_dbi !== undefined ? ` · ${fmt(a.gain_dbi, 0)} dBi` : "");
-		const state = s.keyed ? '<span class="badge b-tx">TX</span>' : '<span class="badge b-rx">RX</span>';
-		const last = s.keyed ? "transmitting" : s.last_tx_s === null ? "no TX yet" : "last TX " + ago(s.last_tx_s) + " ago";
-		return `<tr class="${s.keyed ? "keyed" : ""}">
+		const off = s.connected === false;
+		const state = off ? '<span class="badge b-off">OFF</span>' : s.keyed ? '<span class="badge b-tx">TX</span>' : '<span class="badge b-rx">RX</span>';
+		const last = off ? "reconnecting (kept 30 s)" : s.keyed ? "transmitting" : s.last_tx_s === null ? "no TX yet" : "last TX " + ago(s.last_tx_s) + " ago";
+		return `<tr class="${s.keyed ? "keyed" : ""}${off ? " off" : ""}">
 			<td><span class="call">${esc(s.call)}</span></td>
 			<td>${state} <span class="sub2">${last}</span></td>
 			<td><span style="font-family:var(--mono)">${grid6(s.lat, s.lon)}</span> <span class="sub2">${fmt(s.lat, 2)}, ${fmt(s.lon, 2)}</span></td>
@@ -594,7 +733,8 @@ setInterval(tick, 250);
 
 async function poll() {
 	try {
-		const r = await fetch("/api/state", { cache: "no-store" });
+		const a = authHeader();
+		const r = await fetch("/api/state", { cache: "no-store", headers: a ? { Authorization: a } : {} });
 		if (!r.ok) throw new Error("HTTP " + r.status);
 		S = await r.json();
 		fetchedAt = performance.now();

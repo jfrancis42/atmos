@@ -1,4 +1,7 @@
-# atmos-server (flavor 2, stage 2). Needs libcurl for the SWPC fetch; `make NO_CURL=1` builds without it
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jeff Francis, N0GQ
+#
+# atmos-server. Needs libcurl for the SWPC fetch; `make NO_CURL=1` builds without it
 # (then only a cached SWPC copy, or manual values, can drive the model).
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra

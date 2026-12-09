@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jeff Francis, N0GQ
 # nvis-net.sh — a simulated amateur radio net on an atmos band, with synthesized voices.
 #
 # It starts a private atmos-server on this machine, then plays a net file: each transmission is sent by
@@ -146,7 +147,7 @@ cleanup() {
 trap 'cleanup; exit 130' INT TERM
 trap cleanup EXIT
 
-"$SERVER_BIN" --khz "$KHZ" --utc "$UTC" --wx swpc --cache "${XDG_CACHE_HOME:-$HOME/.cache}/atmos" --port "$PORT" > "$CACHE/server.log" 2>&1 &
+"$SERVER_BIN" --khz "$KHZ" --utc "$UTC" --wx swpc --cache "${XDG_CACHE_HOME:-$HOME/.cache}/atmos" --bind 127.0.0.1 --port "$PORT" > "$CACHE/server.log" 2>&1 &
 SERVER_PID=$!
 sleep 2
 kill -0 $SERVER_PID 2>/dev/null || { echo "nvis-net.sh: atmos-server did not start:" >&2; cat "$CACHE/server.log" >&2; exit 1; }
@@ -170,10 +171,13 @@ for i in "${!KIND[@]}"; do
 	k=${ARG[$i]} l=${LEN[$i]}
 	printf '  %-7s %-13s %3s W  %-10s (%.0f s)\n' "${CALL[$k]}" "${TOWN[$k]}" "${WATTS[$k]}" "${ANT[$k]}" "$l"
 	"$CLIENT_BIN" --port "$PORT" --call "${CALL[$k]}" --lat "${LAT[$k]}" --lon "${LON[$k]}" --antenna "${ANT[$k]}" \
-		--tx-w "${WATTS[$k]}" --keying ptt --send "${FILE[$i]}" --tx-at 0.3 \
+		--tx-w "${WATTS[$k]}" --keying ptt --send "${FILE[$i]}" --tx-at 0.3 --no-reconnect \
 		--duration "$(awk -v l=$l 'BEGIN{print l + 0.8}')" > /dev/null 2>&1 &
 	TX_PID=$!
+	# an over that lost its connection ends (--no-reconnect); belt and braces: never wait past its length + 10 s
+	( sleep "$(awk -v l=$l 'BEGIN{print l + 10}')"; kill "$TX_PID" 2>/dev/null ) & WD_PID=$!
 	wait $TX_PID; TX_PID=
+	kill "$WD_PID" 2>/dev/null; wait "$WD_PID" 2>/dev/null
 	sleep "$(awk -v r=$RANDOM 'BEGIN{printf "%.1f", 1.8 + (r % 15) / 10}')"
 done
 echo "The net is closed."

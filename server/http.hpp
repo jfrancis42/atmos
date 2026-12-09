@@ -5,7 +5,10 @@
 // POSIX sockets. One thread runs serve(): a poll() loop over the listening socket and its connections,
 // all non-blocking, so a slow or hostile client can never stall it (or anything else in the process).
 //
-// What it does: GET / HEAD / POST (and anything else, handed to the handler, which answers 405), bodies by
+// A handler may answer 101 with an upgrade() callback (the WebSocket handshake): once the 101 is written the
+// socket is handed over and this server forgets it.
+//
+// What it does: GET / HEAD / POST / PATCH / DELETE (anything else is handed to the handler, which answers 405), bodies by
 // Content-Length only, keep-alive and pipelining (one response at a time per connection). What it bounds:
 // the request head (16 KiB, 100 header lines), the body (64 KiB), the connection count (64; more get 503), the time a
 // request may take to arrive (10 s; then 408 and close) and an idle keep-alive connection (30 s). What it
@@ -54,6 +57,9 @@ struct Response {
 	std::string content_type = "application/json";
 	std::string body;
 	std::vector<std::pair<std::string, std::string>> headers;   // extra headers
+	// status 101 only: once the response is written, the connection leaves this server. upgrade() gets the
+	// socket (non-blocking; it now owns it), any bytes that arrived after the request, and the peer address.
+	std::function<void(int fd, const std::string &leftover, const std::string &peer)> upgrade;
 };
 
 using Handler = std::function<Response(const Request &)>;
@@ -71,11 +77,12 @@ struct Options {
 inline const char *reason(int s)
 {
 	switch (s) {
+		case 101: return "Switching Protocols"; case 426: return "Upgrade Required";
 		case 200: return "OK"; case 202: return "Accepted"; case 204: return "No Content";
 		case 400: return "Bad Request"; case 401: return "Unauthorized"; case 403: return "Forbidden";
 		case 404: return "Not Found"; case 405: return "Method Not Allowed"; case 408: return "Request Timeout";
 		case 409: return "Conflict"; case 411: return "Length Required"; case 413: return "Payload Too Large";
-		case 415: return "Unsupported Media Type"; case 422: return "Unprocessable Entity";
+		case 415: return "Unsupported Media Type"; case 422: return "Unprocessable Entity"; case 429: return "Too Many Requests";
 		case 431: return "Request Header Fields Too Large"; case 500: return "Internal Server Error";
 		case 501: return "Not Implemented"; case 503: return "Service Unavailable"; case 505: return "HTTP Version Not Supported";
 		default: return "Status";
@@ -126,6 +133,7 @@ struct Conn {
 	double t_req = -1;           // when the first byte of the pending request arrived (-1 = none pending)
 	double t_active = 0;         // last read or write
 	double t_write = 0;          // when the current response was queued
+	std::function<void(int, const std::string &, const std::string &)> upgrade;   // hand over after the 101
 	bool linger = false;         // an error answer: after it, shut down our side and drain the input briefly,
 	bool draining = false;       //   so unread request bytes do not turn the close into a reset that loses it
 	double t_drain = 0;
@@ -139,6 +147,10 @@ inline std::string serialize(const Response &r, bool head_only, bool close)
 	char line[128];
 	std::snprintf(line, sizeof line, "HTTP/1.1 %d %s\r\n", r.status, reason(r.status));
 	o += line;
+	if (r.status == 101) {   // no body, no Content-Length (RFC 9110 8.6)
+		for (auto &h : r.headers) o += h.first + ": " + h.second + "\r\n";
+		return o + "\r\n";
+	}
 	o += "Content-Type: " + r.content_type + "\r\n";
 	o += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
 	o += "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n";
@@ -212,7 +224,7 @@ inline int parse(Conn &c, const Options &o, Request &rq, int &err_status, std::s
 	}
 	if (n_cl > 1) { err_status = 400; err_msg = "more than one Content-Length"; return -1; }
 	if (clen > o.max_body) { err_status = 413; err_msg = "request body too large (max " + std::to_string(o.max_body) + " bytes)"; return -1; }
-	if (rq.method == "POST" && n_cl == 0) { err_status = 411; err_msg = "POST needs a Content-Length"; return -1; }
+	if ((rq.method == "POST" || rq.method == "PATCH") && n_cl == 0) { err_status = 411; err_msg = rq.method + " needs a Content-Length"; return -1; }
 	if (c.in.size() < he + 4 + clen) return 0;
 	rq.body = c.in.substr(he + 4, clen);
 	c.in.erase(0, he + 4 + clen);
@@ -225,6 +237,16 @@ inline int parse(Conn &c, const Options &o, Request &rq, int &err_status, std::s
 inline void serve(int lfd, const Handler &handler, const Options &o, const std::atomic<bool> &stop, const Log &log)
 {
 	using detail::Conn;
+	// the 101 is out: give the socket and whatever followed the request to the upgrade handler
+	auto handover = [](Conn &c) {
+		const int fd = c.fd;
+		c.fd = -1;
+		std::string left;
+		left.swap(c.in);
+		auto up = std::move(c.upgrade);
+		c.upgrade = nullptr;
+		up(fd, left, c.peer);
+	};
 	std::vector<std::unique_ptr<Conn>> conns;
 	std::vector<pollfd> pfd;
 	while (!stop) {
@@ -302,7 +324,8 @@ inline void serve(int lfd, const Handler &handler, const Options &o, const std::
 				else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) closing = true;
 				if (c.out_off == c.out.size()) {
 					c.out.clear(); c.out_off = 0;
-					if (c.close_after) closing = true;
+					if (c.upgrade) { handover(c); closing = true; }
+					else if (c.close_after) closing = true;
 				}
 			}
 			// take the next request off the buffer (pipelining: one response in flight at a time)
@@ -320,6 +343,10 @@ inline void serve(int lfd, const Handler &handler, const Options &o, const std::
 					const std::string conn = lower(rq.header("connection"));
 					// the whole request was consumed, so even an error answer keeps the connection usable
 					close = conn == "close" || (rq.version == "HTTP/1.0" && conn != "keep-alive");
+					if (resp.status == 101) {
+						if (resp.upgrade) { c.upgrade = resp.upgrade; close = false; }
+						else resp = detail::error_response(500, "101 without an upgrade handler");
+					}
 				}
 				c.out = detail::serialize(resp, rq.method == "HEAD", close);
 				c.out_off = 0;
@@ -332,6 +359,7 @@ inline void serve(int lfd, const Handler &handler, const Options &o, const std::
 				else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { closing = true; break; }
 				if (c.out_off == c.out.size()) {
 					c.out.clear(); c.out_off = 0;
+					if (c.upgrade) { handover(c); closing = true; break; }
 					if (close) closing = true;
 				}
 			}

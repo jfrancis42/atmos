@@ -1,13 +1,14 @@
-# atmos-server — a shared, simulated HF frequency (flavor 2, stage 2)
+# atmos-server — a shared, simulated HF frequency (atmos 2.x)
 
-> **Status: stage 2 of flavor 2, work in progress.** It runs, it is tested
-> end to end on one machine (loopback), and its levels match the propagation model it is built on. It has
-> **not** been run across a LAN, with real modems, for more than a few minutes at a time, or in a
-> container. The propagation underneath is the stage-1 parametric model (`docs/propagation.md`), which
+> **Status: work in progress.** It runs, it is tested end to end on one machine (loopback), its levels
+> match the propagation model it is built on, and it runs in a container on a LAN. It has **not** been run
+> with real modems or for long periods under load. The propagation underneath is the stage-1 parametric model (`docs/propagation.md`), which
 > is itself an approximation that has not been validated against VOACAP or on-air statistics.
 
 `atmos-server` simulates **one 3 kHz segment** of the HF spectrum (centre anywhere in 1000–30000 kHz)
-shared by up to N stations that connect over TCP. Each station registers its call sign, position, its
+shared by up to N stations. **One port** (default 8080) carries everything: the web page, the REST API
+(**[`docs/api.md`](api.md)**: control, stations, settings) and each station's audio WebSocket (below).
+Each station registers (`POST /api/stations`) its call sign, position, its
 ITU-R P.372 man-made noise category and, optionally, its antenna and power. The server then streams back,
 in real time, what that station's receiver hears:
 
@@ -30,10 +31,13 @@ silence while keyed, and a noise floor fixed against a reference rather than fol
 cd server && make                    # needs libcurl headers (libcurl4-openssl-dev); `make NO_CURL=1` without
 cd ../examples && make atmos-client
 
-../server/atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2 &
+../server/atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2 &      # listens on 0.0.0.0:8080
 ./atmos-client --call W0AAA --lat 39.74 --lon -104.99 --tone 1000 --tx-at 2 --tx-len 3 --duration 8 &
 ./atmos-client --call K0BBB --lat 39.1 --lon -94.58 --record kc.wav --duration 8 --status
 ```
+
+The clients default to `127.0.0.1:8080`; `--server ws://host:8080` (or `host:port`) points them elsewhere.
+The web page is at `http://localhost:8080/`.
 
 `kc.wav` (9600 Hz, mono, 16-bit) then holds Kansas City's receiver: the band noise, and from 2 s to 5 s
 W0AAA's tone ~27 dB above it, fading. W0AAA's own recording is silent while it transmits.
@@ -41,7 +45,7 @@ W0AAA's tone ~27 dB above it, fading. W0AAA's own recording is silent while it t
 ### "Model the band as it is right now on 14300 kHz"
 
 ```
-atmos-server --now --khz 14300 --bind 0.0.0.0
+atmos-server --now --khz 14300
 ```
 
 `--now` sets the simulated clock to the current UTC (locked to real time) and takes SFI, Kp and the
@@ -51,19 +55,21 @@ over the fetched value.
 ## In a container
 
 `Containerfile` (repository root) builds atmos-server on Debian 13 and runs it as an unprivileged user,
-with the SWPC cache in `/state`:
+with the SWPC cache and the saved settings in `/state`:
 
 ```
 podman build -t atmos-server -f Containerfile .
-podman run -d --name atmos -p 7373:7373 -p 8080:8080 -v atmos-cache:/state atmos-server
-podman run -d --name atmos -p 7373:7373 -p 8080:8080 atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2 \
-    --khz 7100 --bind 0.0.0.0 --cache /state      # options after the image replace the default command
+podman run -d --name atmos -p 8080:8080 -v atmos-state:/state atmos-server
+podman run -d --name atmos -p 8080:8080 -v atmos-state:/state atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2 \
+    --khz 7100 --cache /state --state /state/settings.json      # options after the image replace the default command
 ```
 
-The default command is `--now --khz 14300 --bind 0.0.0.0 --port 7373 --cache /state --threads 3`; the
-web page is on 8080 (`EXPOSE 7373 8080`). The stations' protocol has no authentication: publish 7373 only
-where every client may use it. For the web page set a token with `-e ATMOS_WEB_TOKEN=...` (see *Web page
-and JSON API*).
+The default command is `--now --khz 14300 --bind 0.0.0.0 --port 8080 --cache /state --state
+/state/settings.json --threads 3` (`EXPOSE 8080`: one port for the page, the API and the audio). With
+`--state` a frequency or settings change made from the page survives a container restart, and is restored
+**over** the command line. Authentication is off unless you set it: `-e ATMOS_WEB_USER=... -e
+ATMOS_WEB_PASSWORD=...` and/or `-e ATMOS_WEB_TOKEN=...`, and `-e ATMOS_STATION_PASSWORD=...` to restrict who
+can register (see `docs/api.md`, "Authentication"; put TLS in front before exposing the port).
 
 ## Options
 
@@ -78,8 +84,8 @@ and JSON API*).
 | `--foF2 --foE --hmF2 --foEs --muf3000` | model | global ionosphere overrides (as in `proptable`) |
 | `--no-es`, `--es-seed N` | Es on | random sporadic-E patches off / their seed |
 | `--cache DIR` | `$XDG_CACHE_HOME/atmos` or `~/.cache/atmos` | SWPC cache |
-| `--bind ADDR` | 127.0.0.1 | listen address; `0.0.0.0` for the LAN |
-| `--port N` | 7373 | TCP port; 0 = any free port (printed on stdout as `listening ADDR PORT`) |
+| `--bind ADDR` | 0.0.0.0 | listen address — **all interfaces** by default; `127.0.0.1` for this host only |
+| `--port N` | 8080 | the one TCP port (page, REST API, audio WebSockets); 0 = any free port (printed on stdout as `listening ADDR PORT`) |
 | `--max-stations N` | 16 | station cap (see *CPU and the station cap*) |
 | `--threads N` | cores − 1 | DSP worker threads in addition to the mixer thread |
 | `--block N` | 192 | samples per tick (20 ms at 9600 Hz) |
@@ -91,13 +97,17 @@ and JSON API*).
 | `--vox-threshold N`, `--vox-hang S` | 500, 0.02 | VOX keying (simplex-sim's values) |
 | `--no-fading` | fading on | levels only: no multipath, no Doppler (calibration) |
 | `--no-interference` | on | no site interference for anyone |
-| `--status-every S` | 5 | seconds between unsolicited STATUS messages |
-| `--idle-timeout S` | 30 | drop a client that sends nothing for this long |
+| `--status-every S` | 5 | seconds between `status` events on each audio WebSocket |
+| `--idle-timeout S` | 30 | close an audio WebSocket that sends nothing (not even a pong) for this long |
+| `--station-grace S` | 30 | remove a station whose audio WebSocket stays closed this long (a reconnecting client keeps its id meanwhile) |
+| `--state FILE` | none | save API changes (frequency, propagation, clock) and restore them at startup over the command line (`docs/api.md`, "Persistence") |
 | `--bench N` | — | CPU benchmark with N stations, everyone keyed; prints and exits |
-| `--web-port N` | 8080 | web page / JSON API port; 0 = any free port (printed on stdout as `web ADDR PORT`, after the `listening` line) |
-| `--web-bind ADDR` | 0.0.0.0 | web listen address — **all interfaces** by default |
-| `--web-token SECRET` | none (`$ATMOS_WEB_TOKEN`) | every change (POST) needs `Authorization: Bearer SECRET`; reads stay open |
-| `--no-web` | web on | no web page |
+| `--web-user NAME`, `--web-password PASS`, `--web-password-file FILE` | none (`$ATMOS_WEB_USER`, `$ATMOS_WEB_PASSWORD`) | HTTP Basic login for the page and the admin API; with it the page and reads need it too |
+| `--web-public-reads` | off | with a login: the page and the reads stay open, changes need the login |
+| `--web-token SECRET` | none (`$ATMOS_WEB_TOKEN`) | admin bearer token (scripts); alone it protects changes only |
+| `--station-password P` | none (`$ATMOS_STATION_PASSWORD`) | registering a station needs `X-Atmos-Station-Password` |
+| `--no-web` | web on | no page and no admin API; the station endpoints stay |
+| `--web-port`, `--web-bind` | — | 0.x/1.x names, now the same as `--port` / `--bind` (with a warning) |
 
 Ranges (CLI and web API alike): SFI 50–400, Kp 0–9, SSN 0–400, foF2 0.5–30 MHz, foE 0.3–10 MHz, hmF2
 100–800 km, foEs 0.5–30 MHz, MUF(3000) 1–60 MHz (0 = model for these five), compress up to 100000.
@@ -146,195 +156,143 @@ Ranges (CLI and web API alike): SFI 50–400, Kp 0–9, SSN 0–400, foF2 0.5–
   `hfprop.hpp` is where they would go.
 - User-Agent `atmos-server/0.1`. No credentials.
 
-## Web page and JSON API
+## The web page
 
 `http://<host>:8080/` serves a single self-contained page (no external fonts, scripts or images; works
-offline) that polls `GET /api/state` once a second and sends changes to the two POST endpoints. The same
-API serves scripts:
+offline) that polls `GET /api/state` once a second. It shows the frequency, the simulated clock, the space
+weather and its source, the ionosphere at the stations' midpoint, every station (keyed, connected or
+reconnecting) and every path's SNR, and changes everything `POST /api/settings` can change. **Change
+frequency…** and **Restart band…** open a confirmation step that names the stations that will be cut off
+and needs a tick-box before the button works. When the server has a login or token the page asks for it
+once and keeps it in that browser tab (session storage); on plain HTTP it warns that the password crosses
+the network readable. It is served with a restrictive Content-Security-Policy.
 
-```
-curl -s http://atmos:8080/api/state | jq .wx
-curl -s -X POST -H 'Content-Type: application/json' -d '{"kp":5,"foF2":null}' http://atmos:8080/api/settings
-curl -s -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer SECRET' -d '{}' http://atmos:8080/api/swpc/refresh
-```
+Everything the page does is the REST API, documented in **[`docs/api.md`](api.md)** with every endpoint,
+status code, the authentication switches and the warnings for the two disruptive endpoints.
 
-| method, path | what |
-|---|---|
-| `GET /` | the page (`text/html`, with a restrictive Content-Security-Policy) |
-| `GET /api/state` | everything the page shows (below) |
-| `POST /api/settings` | partial update: a JSON object with any of the keys below. 200 + the new state |
-| `POST /api/swpc/refresh` | source := SWPC, SFI/Kp/SSN overrides cleared, fetch now. 202 + the state (`wx.swpc.fetching` true until the fetch is done) |
-| `GET /healthz` | `ok` (`text/plain`) |
+**What can and cannot change at runtime.** Live: space weather and its source, the ionosphere overrides,
+sporadic E, the simulated clock and its rate, the **centre frequency** (a band restart: every audio
+connection is closed with code 4001, registrations are kept, clients reconnect and read the new centre),
+a full band restart, and each station's position, noise category, antenna, power and keying (`PATCH`).
+Fixed for the life of the process: the station cap, block size, noise reference, fading/interference
+switches, VOX and recompute settings (they shape the per-station DSP state; none is a band condition).
 
-**POST rules.** The body must be sent with `Content-Type: application/json` (else **415**; a cross-site HTML
-form cannot send that type without a CORS preflight, which this server never answers, so another web page
-in a LAN user's browser cannot change the band). With `--web-token`, a missing or wrong
-`Authorization: Bearer <token>` gets **401** with `WWW-Authenticate: Bearer`. A request is validated as a whole
-before anything changes: one bad key and nothing is applied (**400** `{"error": "..."}`, naming the key and
-its range).
-
-**`POST /api/settings` keys** (all optional):
-
-| key | value | effect |
-|---|---|---|
-| `wx_source` | `"swpc"` \| `"manual"` | to manual: SFI/Kp/R12 start from the values in use (the band does not jump); to SWPC: the overrides are cleared and a fetch runs if one is due |
-| `sfi`, `kp`, `ssn` (or `r12`) | number, or `null` | manual value; under SWPC a number **overrides** the fetched value and `null` clears the override. `ssn: null` = derived from SFI |
-| `foF2`, `foE`, `hmF2`, `foEs`, `muf3000` | number, or `null`/`0` | global ionosphere override, as `--foF2` etc.; `null` or 0 = back to the model |
-| `sporadic_e` | bool | random sporadic-E patches on/off (`--no-es`) |
-| `es_seed` | integer ≥ 0 | their seed |
-| `utc` | `"now"` or `"YYYY-MM-DD HH:MM"` (UTC, 1950–2099) | jump the simulated clock |
-| `compress` | number, (0, 100000] | the clock rate (× real time; audio is always real time) |
-| `centre_khz` / `khz` | — | **409**: cannot change while running (below) |
-
-Any other key is a **400**. Changes take effect at the mixer's next tick (20 ms): new drivers or a clock
-change mark every pair for recompute (32 pairs a tick, so 16 stations' 240 pairs take ~160 ms), not after
-the `--recompute` interval. A clock change is waited for (up to 300 ms) so the reply already shows it.
-Forced SWPC fetches are limited to one a minute (the page may be public; NOAA's servers are not ours to
-hammer): inside the minute a refresh still runs, but each file is fetched only when its normal interval
-(SFI 1 h, Kp 15 min, SSN 1 day) is due (`"forced": false` in the reply).
-
-**`GET /api/state`** (abridged):
-
-```json
-{"version": "0.3.0", "server": "atmos-server 0.3.0 (flavor 2 stage 2)", "auth_required": false,
- "centre_khz": 14300, "centre_khz_live": false, "segment_lo_khz": 14298.5, "segment_hi_khz": 14301.5,
- "clock": {"sim_utc": "2026-12-06T18:00:05Z", "sim_t": 1796580005, "compress": 1, "wall_utc": "...", "wall_t": 1796833053,
-           "offset_s": -253048, "live": false},
- "wx": {"source": "swpc",
-        "sfi": {"value": 142, "source": "manual", "text": "manual", "manual": 142},
-        "kp":  {"value": 2, "source": "swpc", "text": "swpc, 2026-12-09T12:00:00", "manual": null},
-        "r12": {"value": 70.1, "source": "swpc", "text": "swpc, mean of 6 months to 2026-11", "manual": null},
-        "swpc": {"network": true, "available": true, "fetching": false, "loaded_utc": "2026-12-09T16:23:06Z",
-                 "sfi": {"value": 121, "source": "swpc", "age_s": 5, "time_tag": "..."}, "kp": {...}, "ssn": {...},
-                 "notes": []}},
- "iono": {"ref": {"lat": 44.5, "lon": -80.5, "what": "midpoint of 4 stations"},
-          "foF2": {"value": 9.5, "override": 9.5}, "foE": {"value": 2.89, "override": null},
-          "hmF2": {...}, "foEs": {...}, "muf3000": {...}, "m3000": 3},
- "sporadic_e": {"random": true, "seed": 1, "fixed_foEs": null},
- "stations": [{"id": 4, "call": "W0AAA", "lat": 39.74, "lon": -104.99, "noise": "residential",
-               "antenna": {"type": "dipole", "height_m": 10}, "tx_w": 100, "keying": "vox", "keyed": true,
-               "last_tx_s": 0, "noise_dbm_3k": -98.6, "foF2": 9.5, "muf3000": 28.5}],
- "paths": [{"from": 4, "to": 1, "snr_db": 27.1, "verdict": "open", "mode": "1F2", "audible": true, "dist_km": 897, "taps": 2}],
- "stats": {"stations": 4, "max_stations": 16, "load": 0.021, "late_ticks": 0, "uptime_s": 5.2, "tick": 260}}
-```
-
-- `wx.*.source`: `swpc` (fetched), `cache` (the SWPC cache; `text` gives its age), `manual`, `default`, or
-  for R12 `derived` (from SFI). `wx.swpc` is the last SWPC load itself, whether or not it is in use.
-  `notes` lists what that load logged (fetch failures, cache fallbacks).
-- `iono` is the model at one reference point: the midpoint of the connected stations (40N 95W with none).
-  Each station also carries its own control-point `foF2` and `muf3000`. `foEs` 0 = no Es patch there.
-- `stations` and `paths` come from a snapshot the mixer publishes every 200 ms; `keyed` is "transmitting in
-  that tick", `last_tx_s` the seconds since it last transmitted (`null` = not yet). `paths` are ordered
-  pairs (`from` transmits, `to` listens), as in STATUS.
-- Times are UTC.
-
-**What cannot be changed at runtime, and why.** The **centre frequency**: the server itself could rebuild
-everything (it already does for new drivers), but stations learn it once, in WELCOME, and do not re-read
-it — atmos-radio, for one, maps its dial from that value — so a live change would leave every connected
-station showing the wrong frequency. Restart with `--khz`. Also fixed: the station cap, block size, noise
-reference, fading/interference switches, VOX and recompute settings (they shape the per-station DSP
-state built at join time; none is a band condition).
-
-**The HTTP server** (`server/http.hpp`) is deliberately small: HTTP/1.1, GET/HEAD/POST, bodies by
-`Content-Length` only (`Transfer-Encoding` → 501, POST without a length → 411), keep-alive and pipelining.
-It is bounded so that a bad or hostile client cannot hurt the audio: request head ≤ 16 KiB and 100 header
-lines (431), body ≤ 64 KiB (413), 64 connections (more get 503), 10 s for a request to arrive (408),
+**The HTTP server** (`server/http.hpp`) is deliberately small: HTTP/1.1, GET/HEAD/POST/PATCH/DELETE, bodies
+by `Content-Length` only, keep-alive and pipelining, and the WebSocket upgrade (after the 101 the socket is
+handed to the audio I/O thread). It is bounded so that a bad or hostile client cannot hurt the audio:
+request head ≤ 16 KiB and 100 header lines, body ≤ 64 KiB, 64 connections, 10 s for a request to arrive,
 30 s idle keep-alive. It is one thread doing non-blocking `poll()`; it never blocks on a client, and it
-touches the mixer only through a snapshot copy and two short locks (settings, clock request). The SWPC
-fetch runs on the space-weather thread, never on the web or mixer thread.
+touches the mixer only through a snapshot copy and short locks. The SWPC fetch runs on the space-weather
+thread, never on the web or mixer thread.
 
-**Security.** No token = **anyone who can reach the port can change the band** (reads are always open).
-`--web-token` / `$ATMOS_WEB_TOKEN` protects changes; the environment variable keeps the token out of `ps`
-and container command lines. Plain HTTP: the token is sent in the clear, so expose the page beyond a
-trusted LAN only behind a TLS proxy. The page itself loads nothing from elsewhere and is served with a
-Content-Security-Policy that forbids it. Changes are logged with the client address
-(`web: settings from 10.1.0.10: {...}`), refused tokens too.
+**Security.** All authentication is **off by default**: anyone who can reach the port can change the band
+and register stations. The switches (`--web-user`/`--web-password`, `--web-token`, `--station-password`)
+are described in `docs/api.md`. Plain HTTP sends them readable: expose the port beyond a trusted LAN only
+behind a TLS proxy. Changes and refused credentials are logged with the client address.
 
-## Protocol, version 1
+## The audio WebSocket (protocol 2)
 
-TCP, one connection per station. Every message is a **frame**: an 8-byte header and a payload. All
-integers are **little-endian**.
+A station registers over REST (`POST /api/stations`, `docs/api.md`), then opens the `ws_url` it was given:
 
 ```
-offset 0  u8[2]  magic "AT"
-offset 2  u8     protocol version = 1
-offset 3  u8     message type
-offset 4  u32    payload length in bytes (max 1 MiB)
-offset 8  ...    payload
+GET /ws/stations/1?token=3b4653be58b370923a9cbee90cdabd34 HTTP/1.1
+Host: atmos:8080
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Sec-WebSocket-Version: 13
 ```
 
-| type | name | direction | payload |
-|---|---|---|---|
-| 1 | HELLO | client → server | JSON registration (below). Must be the first message. |
-| 2 | WELCOME | server → client | JSON: `id`, `call`, `rate` (9600), `block`, `centre_khz`, `noise_dbfs`, `tx_ref_rms`, `keying`, `vox_threshold`, `interference`, `fading`, `max_stations`, `server` |
-| 3 | AUDIO | both | `u64 seq`, `u32 flags`, then S16LE mono samples at 9600 Hz |
-| 4 | PING | both | anything ≤ 1 MiB; answered with PONG carrying the same bytes |
-| 5 | PONG | both | the PING's payload |
-| 6 | STATUS_REQ | client → server | empty; a STATUS follows with the next audio block |
-| 7 | STATUS | server → client | JSON (below); also sent unsolicited every `--status-every` s |
-| 8 | ERROR | server → client | JSON `{"error": "..."}`; the server closes the connection after it |
-| 9 | BYE | both | empty; orderly close |
+RFC 6455, version 13, no extensions (no compression), no subprotocol. The token may also be sent as
+`X-Atmos-Station-Token`. **101** opens it; 401 / 404 / 400 / 426 otherwise (`docs/api.md`). One audio
+connection per station: a second one for the same station replaces the first (which is closed with 4003).
 
-Unknown message types are ignored (forward compatibility). A bad magic, version or oversize frame gets an
-ERROR and a close.
+**Messages.**
 
-### HELLO
+| frame | direction | content |
+|---|---|---|
+| text | server → client | JSON event (below) |
+| binary | both | audio: `u64 seq`, `u32 flags`, then S16LE mono samples at 9600 Hz (all little-endian) |
+| ping / pong | both | the server pings every 10 s; answer pings (RFC 6455 says so anyway). Clients may ping too |
+| close | both | see the close codes |
 
-```json
-{"proto": 1, "call": "W0AAA", "lat": 39.74, "lon": -104.99, "noise": "residential", "rate": 9600,
- "keying": "vox", "tx_w": 100, "interference": true,
- "antenna": {"type": "dipole", "height_m": 10}}
-```
+The client sends **nothing but binary audio** (and ping/pong/close): every control goes through REST. Text
+frames from a client are ignored. Client frames must be masked (RFC 6455); a message may be at most 1 MiB,
+an audio message at most 48000 samples.
 
-- required: `call` (1–16 of A–Z 0–9 / -, upper-cased; must be unique on the frequency), `lat`, `lon`.
-- `noise`: `business` (also `urban`, `industrial`, `city`) \| `residential` (default) \| `rural` \| `quiet`.
-- `keying`: `vox` (default; keyed when the PTT flag is set **or** the audio peak exceeds the VOX
-  threshold, with a 20 ms hang — signum's FIFO mode writes silence between overs, so this just works) or
-  `ptt` (the flag only).
-- `tx_w`: watts, default 100. `antenna`: `type` = `isotropic` \| `dipole` (default, 10 m) \| `vertical` \|
-  `yagi` \| `loop`, with `height_m`, and `gain_dbi`, `fb_db`, `azimuth_deg`, `efficiency_db` as in
-  `hfprop.hpp`'s `Antenna`.
-- `rate`, if present, must be 9600.
+**Events** (`{"type": ...}`):
 
-### AUDIO
+- `welcome` — first, as soon as the socket opens: `proto` (2), `server`, `id`, `call`, `rate` (9600),
+  `block`, `centre_khz`, `noise_dbfs`, `tx_ref_rms`, `keying`, `vox_threshold`, `interference`, `fading`,
+  `max_stations`.
+- `status` — right after `welcome` and then every `--status-every` s:
+
+  ```json
+  {"type": "status", "sim_utc": "2026-12-06T18:00:00Z", "sim_t": 1796580001, "centre_khz": 7200, "compression": 1,
+   "wx": {"sfi": 120, "r12": 71.1, "kp": 2, "sporadic_e": true,
+          "sfi_source": "manual", "kp_source": "manual", "ssn_source": "derived from SFI (ITU-R P.371)"},
+   "you": {"id": 2, "call": "K0BBB", "keyed": false, "noise_dbm_3k": -90.5, "noise": "residential",
+           "underruns": 0, "overruns": 0, "clipped_samples": 0},
+   "stations": [{"id": 1, "call": "W0AAA", "lat": 39.74, "lon": -104.99, "keyed": false, "dist_km": 896.5,
+                 "from": {"snr_db": 19.0, "verdict": "open", "mode": "1F2", "audible": true, "taps": 3},
+                 "to":   {"snr_db": 19.0, "verdict": "open", "mode": "1F2", "audible": true, "taps": 3}}],
+   "server": {"stations": 2, "max_stations": 16, "load": 0.005, "late_ticks": 0}}
+  ```
+
+  `from` is the link from that station to you (what you hear), `to` the reverse. `verdict`: open ≥ +3 dB,
+  marginal −20…+3, closed < −20. `load` is the DSP time as a fraction of real time. The same JSON is in
+  `GET /api/stations/{id}` → `status`.
+- `closing` — just before the server closes the socket on purpose: `code`, `reason` (`frequency_change`,
+  `restart`, `station_removed`), `message` (a sentence), and for a band restart `centre_khz`,
+  `previous_khz`, `reconnect: true`.
+
+**Audio.**
 
 - **Server → client:** one block every block period (`block` samples, 20 ms by default), `seq` = the
-  server's tick number (consecutive). Flags: bit 0 **MUTED** (you were keyed, this block is silence),
-  bit 1 **UNDERRUN** (the server had less than a block of your TX audio this tick and padded with
-  silence), bit 2 **OVERRUN** (your TX audio arrived more than 10 blocks ahead; the oldest was dropped).
-- **Client → server:** TX audio, any number of samples per frame. Flag bit 0 **PTT**. `seq` is
-  informational (the client library echoes the last RX seq it received).
-- **Clocking — lockstep.** The server owns the clock. A client that answers every RX block with exactly
-  one TX block of the same size is locked to the server and never drifts; this is what the client
-  library and `atmos-client` do, and it is the same contract as signum's FIFO lockstep. A client driven
-  by its own sound card should send two or three blocks ahead and match its rate (resampling if needed);
-  the server pads underruns with silence, drops overruns, and flags both.
-- **Latency:** one tick of buffering (20 ms) + the channel lookahead (13 ms) + network.
+  server's tick number. Flags: bit 0 **MUTED** (you were keyed, this block is silence), bit 1 **UNDERRUN**
+  (the server had less than a block of your TX audio and padded with silence), bit 2 **OVERRUN** (your TX
+  audio arrived more than 10 blocks ahead; the oldest was dropped).
+- **Client → server:** TX audio, any number of samples per message. Flag bit 0 **PTT**. `seq` is
+  informational.
+- **Clocking — lockstep.** The server owns the clock. A client that answers every RX block with exactly one
+  TX block of the same size is locked to the server and never drifts (the client library and
+  `atmos-client` do this). A client driven by its own sound card should send two or three blocks ahead and
+  match its rate; the server pads underruns, drops overruns, and flags both.
+- **A slow reader is dropped, never waited for:** the mixer only appends to a per-station buffer; more than
+  5 s of unsent audio closes that connection (4004). Nobody else is affected.
+- **Latency:** one tick (20 ms) + the channel lookahead (13 ms) + network.
 
-### STATUS
+**Close codes.**
 
-```json
-{"sim_utc": "2026-12-06T18:00:05Z", "sim_t": 1796580005, "centre_khz": 14300, "compression": 1,
- "wx": {"sfi": 120, "r12": 71.1, "kp": 2, "sporadic_e": false,
-        "sfi_source": "manual", "kp_source": "manual", "ssn_source": "derived from SFI (ITU-R P.371)"},
- "you": {"id": 1, "call": "K0BBB", "keyed": false, "noise_dbm_3k": -98.6, "noise": "residential",
-         "underruns": 0, "overruns": 0, "clipped_samples": 0},
- "stations": [{"id": 2, "call": "W0AAA", "lat": 39.74, "lon": -104.99, "keyed": true, "dist_km": 880.1,
-               "from": {"snr_db": 26.9, "verdict": "open", "mode": "1F2", "audible": true, "taps": 2},
-               "to":   {"snr_db": 26.9, "verdict": "open", "mode": "1F2", "audible": true, "taps": 2}}],
- "server": {"stations": 2, "max_stations": 16, "load": 0.02, "late_ticks": 0}}
-```
+| code | meaning | what a client should do |
+|---|---|---|
+| 1000 | normal (the client closed) | — |
+| 1001 | server shutting down | reconnect with back-off; the station will be gone: register again |
+| 1002 / 1007 / 1008 / 1009 | protocol error / invalid UTF-8 / malformed audio / message too big | fix the client |
+| 4000 | station removed (DELETE, or no audio connection for the grace period) | register again if wanted |
+| 4001 | **frequency changed** — registration kept | `GET /api/stations/{id}` for the new `centre_khz`, reopen `ws_url` |
+| 4002 | **band restart** — every registration dropped | `POST /api/stations` again, open the new `ws_url` |
+| 4003 | replaced by a newer connection for the same station | do not fight it |
+| 4004 | too slow: more than 5 s of audio unread | reconnect; read faster |
+| 4005 | idle: nothing received for `--idle-timeout` | send audio every block (lockstep), answer pings |
 
-`from` is the link from that station to you (what you hear), `to` the reverse. `verdict`: open ≥ +3 dB,
-marginal −20…+3, closed < −20. `load` is the DSP time as a fraction of real time (wall clock, all threads).
+**Reconnect advice** (what `include/atmos/client.hpp` does; `examples/python/atmos_station.py` does the same
+in Python). On any disconnect — a close code, a reset, a read timeout (the server sends audio every 20 ms,
+so 15 s of silence means the link is dead) — wait 0.5 s doubling to 10 s, ±25 % jitter, then:
+`GET /api/stations/{id}` with your token. **200**: still registered, take `centre_khz` (the band may have
+moved), reopen `ws_url`. **404** (or 401): register again with the same settings and open the new `ws_url`.
+No answer: wait and try again. Stop only when the server refuses the registration for good (400, or 401 on
+the station password).
 
 ## How it works
 
-- **Threads:** an I/O thread (`poll()` over the listening socket and every client; parses frames, queues
-  TX audio, answers PING/HELLO), a mixer thread that ticks every block period on the monotonic clock, a
-  pool of DSP workers it hands each tick's channel work to, a space-weather thread (refreshes SWPC while
-  the source is SWPC, or when the web page asks) and the web thread.
-  Sends are non-blocking; a client more than 5 s behind on reading is dropped.
+- **Threads:** the HTTP thread (`poll()` over the one listening socket and every HTTP connection; serves the
+  page and the REST API, and hands each upgraded WebSocket to the audio thread), the audio I/O thread
+  (`poll()` over every station's WebSocket; parses frames, queues TX audio, answers pings, runs the closing
+  handshake, drops connections that misbehave or fall behind), a mixer thread that ticks every block
+  period on the monotonic clock, a pool of DSP workers it hands each tick's channel work to, and a
+  space-weather thread (refreshes SWPC while the source is SWPC, or when the page asks). Sends are
+  non-blocking everywhere; only the audio thread closes a station's socket.
 - **Each tick:** take one block of TX audio from every station, decide who is keyed, run every audible
   pair whose transmitter is on the air through its `Stream` (in parallel), run every un-muted receiver's
   noise generator, then mix per receiver and send.
@@ -389,11 +347,11 @@ a pair is about 8× cheaper. Measured on this machine only; the container's core
   direction). A 48 kHz client resamples on its side.
 - **No AGC, no SSB filter, no radio offsets** (frequency offset, clock ppm) — simplex-sim has these as
   per-receiver options; they are not ported yet. There is no ALC either.
-- **No authentication and no encryption** on the stations' protocol. Bind it to a LAN address only (or
-  loopback). Anyone who can reach the port can register a station. The web page has optional token
-  protection for changes (above), but no TLS.
+- **No TLS.** All authentication is off by default; the optional login, token and station password cross
+  plain HTTP readable (`docs/api.md`). Put a TLS proxy in front before exposing the port beyond a trusted
+  LAN. The client library speaks `ws://` only.
 - **One segment per process.** Several segments = several processes on different ports.
-- **Station positions are fixed** for the life of a connection (re-register to move).
+- **Stations are not persisted** across a server restart (clients register again by themselves).
 - **The propagation model** is the stage-1 parametric approximation; see `docs/propagation.md` for what
   is known to be off (long DX leans pessimistic; foF2 probably 1–2 MHz low in a December noon).
 - **A collision** is modelled as each listener hearing the sum; there is no capture effect (FM-like
@@ -403,8 +361,10 @@ a pair is about 8× cheaper. Measured on this machine only; the container's core
 
 - `server/atmos-server.cpp` — the server; `server/swpc.hpp` — SWPC fetch + cache; `server/http.hpp` — the
   small HTTP server; `server/web_ui.html` — the web page (turned into `web_ui.inc` by `server/Makefile`).
-- `include/atmos/proto.hpp` — the wire format; `include/atmos/client.hpp` — the client library;
-  `include/atmos/json.hpp` — the small JSON reader/writer both use.
-- `examples/atmos-client.cpp` — a test station (send a tone or a WAV, record a WAV, print STATUS).
-- `tests/server_test.cpp` — the end-to-end test; `tests/web_test.cpp` — the web page / API test (`cd tests &&
-  make test`).
+- `include/atmos/proto.hpp` — the audio message format; `include/atmos/ws.hpp` — WebSocket framing, SHA-1,
+  base64; `include/atmos/client.hpp` — the client library (REST + WebSocket + reconnect, Linux and Windows);
+  `include/atmos/json.hpp` — the small JSON reader/writer they use.
+- `examples/atmos-client.cpp` — a test station (send a tone or a WAV, record a WAV, print status).
+- `examples/python/` — Python examples of the REST API and a station over the WebSocket (stdlib only).
+- `tests/server_test.cpp` — the end-to-end levels test; `tests/web_test.cpp` — the page / REST / WebSocket /
+  reconnect / auth test; `tests/python_examples_test.py` — the Python examples (`cd tests && make test`).

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jeff Francis, N0GQ
 //
-// atmos-client — a test station for atmos-server (flavor 2). It registers, then in lockstep with the
-// server records what it hears to a WAV file and, at a chosen moment, transmits a tone or a WAV file.
+// atmos-client — a test station for atmos-server 2.x. It registers (REST), then in lockstep with the
+// server (audio WebSocket) records what it hears to a WAV file and, at a chosen moment, transmits a tone
+// or a WAV file. It reconnects by itself after any disconnect (--no-reconnect: exit instead).
 // Two of these on one host can exchange audio through the server:
 //
 //   ./atmos-server --utc "2026-12-06 18:00" --sfi 120 &
@@ -68,7 +69,10 @@ static void usage()
 {
 	std::printf(
 	    "usage: atmos-client --call CALL --lat LAT --lon LON [options]\n"
-	    "  --host H --port N     server (default 127.0.0.1:7373)\n"
+	    "  --server URL          server: ws://host:8080, http://host:8080, host:port or host (default 127.0.0.1:8080)\n"
+	    "  --host H --port N     the same as --server H:N\n"
+	    "  --no-reconnect        exit when the connection drops (default: reconnect, also after a frequency change)\n"
+	    "  --station-password P  a server run with --station-password (default $ATMOS_STATION_PASSWORD)\n"
 	    "  --noise CAT           business|residential|rural|quiet (default residential)\n"
 	    "  --antenna TYPE[,H]    isotropic|dipole|vertical|yagi|loop, optional height in m (default: server's dipole at 10 m)\n"
 	    "  --tx-w W              transmitter power (default 100)\n"
@@ -82,13 +86,16 @@ static void usage()
 	    "  --send FILE.wav       ... or a WAV file (9600 Hz mono 16-bit)\n"
 	    "  --tone-rms R          tone RMS (default 5657 = the server's full-power reference)\n"
 	    "  --tx-at S --tx-len S  start transmitting S seconds after connecting, for S seconds (tone; default 2 and 3)\n"
-	    "  --status              print every STATUS message (JSON) to stdout\n");
+	    "  --status              print every status event (JSON) to stdout\n"
+	    "Connection events (disconnected, reconnecting, frequency changed) are reported on stderr.\n");
 }
 
 int main(int argc, char **argv)
 {
-	std::string host = "127.0.0.1", record, sendfile, antenna;
+	std::string host = "127.0.0.1", record, sendfile, antenna, server;
 	int port = atmos::proto::kDefaultPort;
+	bool reconnect = true;
+	std::string station_pw = std::getenv("ATMOS_STATION_PASSWORD") ? std::getenv("ATMOS_STATION_PASSWORD") : "";
 	atmos::Registration reg;
 	double duration = 10, tone = 0, tone_rms = 5657, tx_at = 2, tx_len = 3;
 	bool show_status = false, have_lat = false, have_lon = false, to_stdout = false;
@@ -96,6 +103,9 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
 		if (a == "--host") host = need(i);
+		else if (a == "--server") server = need(i);
+		else if (a == "--no-reconnect") reconnect = false;
+		else if (a == "--station-password") station_pw = need(i);
 		else if (a == "--port") port = std::atoi(need(i));
 		else if (a == "--call") reg.call = need(i);
 		else if (a == "--lat") { reg.lat = std::atof(need(i)); have_lat = true; }
@@ -134,9 +144,13 @@ int main(int argc, char **argv)
 	}
 
 	atmos::Client cl;
+	cl.set_reconnect(reconnect);
+	cl.set_station_password(station_pw);
+	cl.on_event = [&](const atmos::Client::Event &e) { std::fprintf(stderr, "atmos-client: %s: %s\n", reg.call.c_str(), e.message.c_str()); };
 	std::string err;
-	if (!cl.connect(host, port, reg, err)) { std::fprintf(stderr, "atmos-client: %s\n", err.c_str()); return 1; }
-	std::fprintf(stderr, "atmos-client: %s registered as id %d, block %d\n", reg.call.c_str(), cl.id(), cl.block());
+	if (server.empty()) server = (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" + std::to_string(port);
+	if (!cl.connect(server, reg, err)) { std::fprintf(stderr, "atmos-client: %s\n", err.c_str()); return 1; }
+	std::fprintf(stderr, "atmos-client: %s registered as id %d, block %d, %.1f kHz\n", reg.call.c_str(), cl.id(), cl.block(), cl.centre_khz());
 	const long total = duration > 0 ? long(duration * 9600) : -1, tx_start = long(tx_at * 9600);   // --duration 0: until killed
 	FILE *status_out = to_stdout ? stderr : stdout;   // stdout carries the audio then
 	std::vector<int16_t> rx, tx, rec;
@@ -166,7 +180,7 @@ int main(int argc, char **argv)
 	}
 	cl.close();
 	if (!record.empty() && !write_wav(record, rec)) { std::fprintf(stderr, "cannot write %s\n", record.c_str()); return 1; }
-	std::fprintf(stderr, "atmos-client: %s done, %.1f s, %ld blocks muted (keyed), %ld underruns%s%s\n", reg.call.c_str(), double(n) / 9600, muted, underruns,
-	             record.empty() ? "" : ", recorded ", record.c_str());
+	std::fprintf(stderr, "atmos-client: %s done, %.1f s, %ld blocks muted (keyed), %ld underruns, %ld reconnects%s%s\n", reg.call.c_str(), double(n) / 9600, muted,
+	             underruns, cl.reconnects(), record.empty() ? "" : ", recorded ", record.c_str());
 	return 0;
 }
