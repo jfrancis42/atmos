@@ -54,7 +54,7 @@ configuration would work in real life. If you simulate two stations on
 80m 1000 miles apart at local noon, you're both going to hear nothing
 but static. This software does "make it sound like you're on the
 radio", but it does it in a way that a real radio does. If two
-stations are not hearing each other, it may not be a osftware
+stations are not hearing each other, it may not be a software
 problem. It may be a propagation problem.
 
 It's also important to note that I have not tried the Windows client
