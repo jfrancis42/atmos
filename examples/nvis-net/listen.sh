@@ -24,6 +24,7 @@ set -u
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 CLIENT=$ROOT/examples/atmos-client
+[ -f "$ROOT/examples/Makefile" ] || CLIENT=$(command -v atmos-client || echo "$CLIENT")   # installed from the .deb
 
 CALL=N0CALL LAT=39.39 LON=-104.75 NOISE=rural ANTENNA=dipole,10 HOST=127.0.0.1 PORT=7374 DURATION=0 RECORD= PLAYER=
 while [ $# -gt 0 ]; do

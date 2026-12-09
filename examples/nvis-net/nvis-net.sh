@@ -30,6 +30,10 @@ HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 SERVER_BIN=$ROOT/server/atmos-server
 CLIENT_BIN=$ROOT/examples/atmos-client
+# installed from the .deb (no source tree beside the script): use the installed programs
+if [ ! -f "$ROOT/server/Makefile" ]; then
+	SERVER_BIN=$(command -v atmos-server || echo "$SERVER_BIN"); CLIENT_BIN=$(command -v atmos-client || echo "$CLIENT_BIN")
+fi
 
 NET=$HERE/douglas-county.net KHZ=7242 AT=10:00 DATE= TZ_NAME=America/Denver PORT=7374
 LISTEN=1 RECORD= RENDER_ONLY=0 INSTALL_PIPER=0 LLAT=39.39 LLON=-104.75 LNOISE=rural
