@@ -74,8 +74,10 @@ static void usage()
 	    "  --tx-w W              transmitter power (default 100)\n"
 	    "  --keying vox|ptt      (default vox: the PTT flag or loud audio keys the station)\n"
 	    "  --no-interference     no site interference (PLC comb, carriers) at this receiver\n"
-	    "  --duration S          stay on for S seconds (default 10)\n"
+	    "  --duration S          stay on for S seconds (default 10; 0 = until stopped)\n"
 	    "  --record FILE.wav     record everything this station hears (9600 Hz mono 16-bit)\n"
+	    "  --stdout              stream what this station hears to stdout as it arrives: raw 16-bit\n"
+	    "                        little-endian mono at 9600 Hz, e.g. | aplay -t raw -f S16_LE -r 9600 -c 1\n"
 	    "  --tone HZ             transmit a tone ...\n"
 	    "  --send FILE.wav       ... or a WAV file (9600 Hz mono 16-bit)\n"
 	    "  --tone-rms R          tone RMS (default 5657 = the server's full-power reference)\n"
@@ -89,7 +91,7 @@ int main(int argc, char **argv)
 	int port = atmos::proto::kDefaultPort;
 	atmos::Registration reg;
 	double duration = 10, tone = 0, tone_rms = 5657, tx_at = 2, tx_len = 3;
-	bool show_status = false, have_lat = false, have_lon = false;
+	bool show_status = false, have_lat = false, have_lon = false, to_stdout = false;
 	auto need = [&](int &i) -> const char * { if (i + 1 >= argc) { std::fprintf(stderr, "missing value after %s\n", argv[i]); std::exit(2); } return argv[++i]; };
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
@@ -111,6 +113,7 @@ int main(int argc, char **argv)
 		else if (a == "--tx-at") tx_at = std::atof(need(i));
 		else if (a == "--tx-len") tx_len = std::atof(need(i));
 		else if (a == "--status") show_status = true;
+		else if (a == "--stdout") to_stdout = true;
 		else if (a == "-h" || a == "--help") { usage(); return 0; }
 		else { std::fprintf(stderr, "unknown option %s (--help)\n", a.c_str()); return 2; }
 	}
@@ -134,17 +137,24 @@ int main(int argc, char **argv)
 	std::string err;
 	if (!cl.connect(host, port, reg, err)) { std::fprintf(stderr, "atmos-client: %s\n", err.c_str()); return 1; }
 	std::fprintf(stderr, "atmos-client: %s registered as id %d, block %d\n", reg.call.c_str(), cl.id(), cl.block());
-	const long total = long(duration * 9600), tx_start = long(tx_at * 9600);
+	const long total = duration > 0 ? long(duration * 9600) : -1, tx_start = long(tx_at * 9600);   // --duration 0: until killed
+	FILE *status_out = to_stdout ? stderr : stdout;   // stdout carries the audio then
 	std::vector<int16_t> rx, tx, rec;
 	long n = 0, muted = 0, underruns = 0;
 	long seen_status = 0;
-	while (n < total) {
+	while (total < 0 || n < total) {
 		uint32_t flags = 0;
 		if (!cl.recv_audio(rx, nullptr, &flags)) { std::fprintf(stderr, "atmos-client: %s\n", cl.last_error().c_str()); break; }
 		if (flags & atmos::proto::kFlagMuted) muted++;
 		if (flags & atmos::proto::kFlagUnderrun) underruns++;
 		if (!record.empty()) rec.insert(rec.end(), rx.begin(), rx.end());
-		if (show_status && cl.status_count() != seen_status) { seen_status = cl.status_count(); std::printf("%s\n", cl.last_status().dump().c_str()); std::fflush(stdout); }
+		if (to_stdout && !rx.empty()) {   // little-endian whatever the host
+			std::vector<uint8_t> b(rx.size() * 2);
+			for (size_t i = 0; i < rx.size(); i++) { b[2 * i] = uint8_t(uint16_t(rx[i])); b[2 * i + 1] = uint8_t(uint16_t(rx[i]) >> 8); }
+			if (std::fwrite(b.data(), 1, b.size(), stdout) != b.size()) break;   // the player went away
+			std::fflush(stdout);
+		}
+		if (show_status && cl.status_count() != seen_status) { seen_status = cl.status_count(); std::fprintf(status_out, "%s\n", cl.last_status().dump().c_str()); std::fflush(status_out); }
 		tx.assign(rx.size(), 0);
 		bool keyed = false;
 		for (size_t i = 0; i < tx.size(); i++) {

@@ -1,0 +1,57 @@
+# douglas-county.net — a Tuesday-morning 40 m NVIS net in Douglas County, Colorado (made up: call signs,
+# names and stations are fictional; any resemblance to a real station is coincidence).
+#
+# STATION|key|call|call as spoken|town|lat|lon|antenna[,height m]|watts|piper speaker|espeak voice
+# key|text        a transmission; the call and town are said before and after it
+# PAUSE|seconds   net control waits and nobody answers
+# Piper speakers are from en_US-libritts_r-medium (picked for low pitch: the club is almost all men).
+STATION|P|W0PKR|W zero P K R|Parker|39.5186|-104.7614|dipole,8|100|413|m1
+STATION|E|KE0ELZ|K E zero E L Z|Elizabeth|39.3603|-104.5969|dipole,9|75|7|m2
+STATION|K|W0KIO|W zero K I O|Kiowa|39.3472|-104.4644|dipole,6|30|399|m3
+STATION|D|N0DEN|N zero D E N|Denver|39.7392|-104.9903|dipole,10|50|168|m4
+STATION|M|KD0MON|K D zero M O N|Monument|39.0917|-104.8728|dipole,8|100|854|m5
+STATION|B|AB0BFT|A B zero B F T|Black Forest|39.0136|-104.7008|dipole,9|5|784|m6
+STATION|F|KF0FTN|K F zero F T N|Franktown|39.2450|-104.7600|dipole,9|20|637|m7
+STATION|V|K0CRK|K zero C R K|Castle Rock|39.3722|-104.8561|vertical|100|805|m1
+STATION|L|KE0LSP|K E zero L S P|Larkspur|39.2286|-104.8869|dipole,9|2|105|m3
+P|Good morning. This is the Tuesday morning Douglas County forty meter N V I S net. My name is Dave, and I'll be net control this morning from Parker. This is a directed net. Please do not transmit unless you are called by net control, except for emergency or priority traffic. The purpose of the net is to exercise near vertical incidence skywave across the county and the surrounding area. Is there any emergency or priority traffic? Please call now.
+PAUSE|5
+P|Hearing none, we'll take check-ins by area. Please give your call phonetically, your name, your location, and your power and antenna. Stations in Elizabeth and Elbert County, please call now.
+E|Good morning Dave. Kilo Echo Zero Echo Lima Zulu. This is Mike in Elizabeth, seventy five watts into a dipole at thirty feet. Nothing for the net.
+K|Morning Dave. Whiskey Zero Kilo India Oscar. Bob in Kiowa, thirty watts into a dipole only twenty feet off the ground. Nothing for the net.
+P|Good morning Mike, you're five nine. Bob, five eight on thirty watts. Thanks to you both. Stations in the Denver area, please call now.
+D|Good morning net. November Zero Delta Echo November. This is Steve in Denver, fifty watts into a dipole in the attic. Nothing for the net.
+P|Thanks Steve, you're five nine here. Stations in Monument, Black Forest and on the Palmer Divide, please call now.
+M|Good morning Dave. Kilo Delta Zero Mike Oscar November. This is Greg in Monument, one hundred watts into a new dipole about twenty five feet up. I took the vertical down last weekend, so this is its first net.
+B|Alpha Bravo Zero Bravo Foxtrot Tango. Jim in Black Forest, running five watts from the Q R P rig this morning, into a dipole at thirty feet. Nothing for the net.
+P|Greg, you're five nine, a big improvement over the vertical. Jim, five watts is making a solid five seven into Parker. Stations in Franktown and Castle Rock, please call now.
+F|Good morning Dave. Kilo Foxtrot Zero Foxtrot Tango November. Ron in Franktown, twenty watts from the battery and solar panel, dipole at thirty feet. Nothing for the net.
+V|Good morning. Kilo Zero Charlie Romeo Kilo. This is Rich in Castle Rock, one hundred watts into my forty three foot vertical. Nothing for the net.
+P|Ron, you're five eight. Rich, you're about three by four, in and out of the noise, but I got most of it. Did I hear the word vertical in there?
+V|You sure did, Dave. Forty three foot vertical. I worked Italy on it last night, so I don't know what you fellows keep complaining about.
+P|Last night, sure. We'll talk about that. Stations in Larkspur and the south county, please call now.
+L|Good morning Dave. Kilo Echo Zero Lima Sierra Papa. Tom in Larkspur, two watts from the little homebrew rig, into a dipole at thirty feet. Nothing for the net.
+P|Tom, two watts is making five six into Parker. Very nice. Any additional check-ins, or any station I've missed? Please call now.
+PAUSE|5
+P|Thank you. We'll go around for signal reports and comments. With nine stations, please keep it brief. Elizabeth, Mike, go ahead.
+E|Thanks Dave. From Elizabeth, Parker, Denver and Monument are all five nine plus ten. Bob is five nine, Ron five nine, Jim five eight on five watts, and Tom five seven on two watts. Rich, I could hear you, but you were down in the noise, maybe four five. One comment. The county exercise is the second Saturday of next month, and they want operators who can run four hours on battery. Back to net control.
+P|Thanks Mike. Kiowa, Bob, go ahead.
+K|From Kiowa, Parker, Elizabeth, Denver and Monument are all five nine plus ten. Ron five nine, Jim five eight, Tom five seven. Rich, I heard somebody there, but I couldn't pull a call sign out of it. Thirty watts seems to be plenty this morning. Back to net.
+P|Denver, Steve, go ahead.
+D|From Denver, Parker and Monument five nine, Elizabeth five eight, Bob and Ron five seven, Jim five six, and Tom five five on two watts, which is impressive under my noise. My noise is about S seven in the city this morning. Rich, sorry, I didn't hear you at all. Back to you Dave.
+P|Monument, Greg, go ahead.
+M|From Monument, Parker, Elizabeth and Denver are five nine. Bob and Ron five eight, Jim five seven, Tom five six. Rich, I couldn't copy you either. I was in exactly your spot last month, and the dipole fixed it in an afternoon. I'll come over and help you put one up. Back to net control.
+P|Black Forest, Jim, go ahead.
+B|From Black Forest on five watts. Parker, Elizabeth, Denver and Monument are five nine plus ten. Bob five nine, Ron five nine, Tom five seven, and Rich four four. Five watts and a low dipole, and nobody has asked me for a repeat yet. Back to net.
+P|Franktown, Ron, go ahead.
+F|From Franktown, everyone is five nine plus. Tom is five seven. And Rich, you're five five here, the best of anybody, but I think that's ground wave. You're only about six miles from me. The battery is holding at twelve point eight volts. Back to net control.
+P|Castle Rock, Rich, go ahead.
+V|Well Dave, I have to admit it. I'm hearing you about three by four, Ron a little, and the rest of the net not at all. Maybe there's something to this dipole business. But the vertical stays up for D X. Back to you.
+P|An honest report, thanks Rich. Larkspur, Tom, go ahead.
+L|From Larkspur on two watts, everybody is five nine here. Rich, you're five five on peaks. I think the lesson this morning is that the antenna matters a lot more than the power. Back to net control.
+P|Thanks Tom. Reports from Parker. Mike five nine, Steve five nine, Greg five nine, Bob five eight on thirty watts, Ron five eight on twenty, Jim five seven on five watts, Tom five six on two watts, and Rich three four on one hundred watts. So this morning a low dipole on two watts beat a vertical on a hundred. That's N V I S in a nutshell. A note on conditions. In the winter, forty meters doesn't open for N V I S until the sun has been up a couple of hours, which is why the net is at ten this month. Before that, eighty meters is the better band. Any final comments or traffic before we close? Please call now.
+PAUSE|8
+P|Hearing none, this closes the Tuesday morning forty meter N V I S net. Thank you all for checking in, and Rich, Greg has your number. This frequency is returned to normal amateur use. Seventy three.
+V|Seventy three. I'll go price some wire.
+K|Seventy three everybody.
+L|Seventy three Dave, thanks for the net.

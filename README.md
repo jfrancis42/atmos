@@ -1,6 +1,6 @@
 # atmos — a realistic HF channel simulator (C++17, header-only)
 
-**Version 0.2.1** (2026-12-08; `ATMOS_VERSION` in `include/hfsim/version.hpp`). See [Changes](#changes).
+**Version 0.2.2** (2026-12-09; `ATMOS_VERSION` in `include/hfsim/version.hpp`). See [Changes](#changes).
 
 > **STATUS: pre-release.** This is a working, self-contained library, but it has **not yet
 > passed its accuracy gate** (validation against recorded real off-air HF). Treat the numbers as
@@ -208,6 +208,50 @@ A `Containerfile` in the repository root builds the server into an image (`podma
 container models 14300 kHz as it is right now (`--now`); give other server options after the image
 name to change that.
 
+### Demo: a simulated 40 m NVIS net, with voices (`examples/nvis-net/`)
+
+`examples/nvis-net/nvis-net.sh` runs a whole amateur radio net on a private atmos server and lets you
+listen to it. Nine made-up stations around Douglas County, Colorado, check in to a Tuesday-morning 40 m
+NVIS net on 7242 kHz and give each other signal reports, with synthesized voices. Their setups run from
+100 W down to 2 W, and one of them is on a vertical. Every transmission starts and ends with the station's
+call sign and town ("K zero C R K, Castle Rock"), so you can hear what each place, power and antenna sounds
+like at the listener. It takes about 13 minutes.
+
+```
+cd examples/nvis-net
+./nvis-net.sh                      # the net at 10:00 local (America/Denver) today, to your speakers
+./nvis-net.sh --install-piper      # the same with natural voices (first run sets up Piper, ~80 MB)
+./nvis-net.sh --at 08:00           # December: 40 m NVIS has not opened yet; expect static
+./nvis-net.sh --record net.wav     # to a WAV instead of the speakers (no sound card needed)
+```
+
+- **The band** is modelled at the time you choose (`--at`, `--date`, `--tz`), with live space weather from
+  NOAA SWPC (cached; offline falls back to the cache, then to defaults). In winter the model opens 40 m
+  NVIS around 09:00 and closes it around 17:00 local, which is why the default is 10:00.
+- **The listener** is `listen.sh`, a receive-only station (call `N0CALL`, Franktown by default) that plays
+  what it hears through PipeWire, PulseAudio or ALSA. It also works on its own against any atmos server:
+  `./listen.sh --host atmos.example.org --port 7373 --lat 39.74 --lon -104.99 --noise business`.
+- **Your own net:** the stations and the script are a text file (`douglas-county.net`: one `STATION|...`
+  line per station, then one line per transmission). Pass yours with `--net FILE`.
+- **The voices** are not processed by a radio model: each station's speech goes into the segment
+  band-limited to 300–2700 Hz and compressed, like SSB audio, and the listener hears it through the
+  simulated band (fading, noise, static).
+- **The signal reports** the stations give each other are written into the net file, chosen from the
+  model's predicted signal-to-noise between each pair. They are not measured live.
+
+Packages it needs (Debian/Ubuntu names; Arch and Fedora names are similar):
+
+| Package | For |
+|---|---|
+| `g++`, `make` | building `atmos-server` and `atmos-client` on the first run |
+| `libcurl4-openssl-dev` | live space weather (optional: without it the server builds with `NO_CURL=1` and uses defaults) |
+| `sox` | preparing the voices; recording with `--record` |
+| `espeak-ng` | the voices, or instead `python3` with `python3-venv` for Piper (`--install-piper`) |
+| `pipewire-bin` (`pw-play`), `pulseaudio-utils` (`paplay`) or `alsa-utils` (`aplay`) | playing live; not needed with `--record` |
+
+`atmos-client` gained `--stdout` (stream what the station hears as raw S16LE at 9600 Hz) and
+`--duration 0` (stay on until stopped) for this.
+
 ## Signal levels and scaling
 
 The channel is scale-invariant: a caller feeding ±8000-scale samples gets the same relative degradation
@@ -316,6 +360,11 @@ Still to do before a standalone public release:
 - A frozen public API and versioned releases.
 
 ## Changes
+
+- **0.2.2 (2026-12-09)** — Demo `examples/nvis-net/`: a simulated 40 m NVIS net with synthesized voices on a
+  private server (`nvis-net.sh`), and a receive-only listening station that plays any atmos server live
+  (`listen.sh`). `atmos-client --stdout` streams what a station hears as raw S16LE; `--duration 0` stays on
+  until stopped. The library and server are unchanged.
 
 - **0.2.1 (2026-12-08)** — The client library (`include/atmos/client.hpp`) also builds on Windows (Winsock 2,
   MinGW-w64 or MSVC; link `ws2_32`), for atmos-radio's Windows build. The POSIX code path behaves as before;
