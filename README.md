@@ -515,9 +515,9 @@ Still to do before a standalone public release:
   off for 5 minutes, `--restart-min-interval` (10 s, was 3). **`--trusted-proxy`** for running behind nginx
   (its `X-Forwarded-For` names the client), **`--allowed-host`** against DNS rebinding on an open server;
   anonymous reads no longer show server paths; safer cache-file writes. `docs/server.md` has an nginx
-  example with TLS. **More realistic signal levels:** every received signal is 20 dB weaker by default
+  example with TLS. **More realistic signal levels:** every received signal is 15 dB weaker by default
   (`--station-loss`: the +8 to +11 dB offset measured against ~150 million WSPR spots, real feedlines, grounds
-  and antennas against ideal ones, raised by ear to match a real rural station), so strong stations carry audible static under the voice. `atmos-client --agc`, a
+  and antennas against ideal ones, raised by ear; `--station-loss 20` matches a quiet rural station), so strong stations carry audible static under the voice. `atmos-client --agc`, a
   receiver AGC; the net demo's `listen.sh` uses it (without it the static between overs was inaudible).
 - **2.0.1 (2026-12-09)** — Packaging: an **AppImage** of the server and its tools beside the `.deb`
   (`packaging/build-appimage.sh`; subcommands `client`, `proptable`, `nvis-net`, `listen`, `examples`).
