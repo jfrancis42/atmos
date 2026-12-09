@@ -5,7 +5,10 @@
 #
 # It starts a private atmos-server on this machine, then plays a net file: each transmission is sent by
 # its station (call sign, position, antenna and power) through the simulated band, one over after
-# another, and listen.sh plays what a listening station hears. Every transmission starts and ends with
+# another, and a listening station hears it. With atmos-radio installed (or built beside atmos), every
+# station is an atmos-radio, a real SSB transceiver (LSB, filters, AGC), and yours opens with its front
+# panel and waterfall; without it, atmos-client sends and listen.sh plays the raw band. Every
+# transmission starts and ends with
 # the station's call sign and town, so you can judge the signal from each place.
 #
 # The default net (douglas-county.net) is a Tuesday-morning 40 m NVIS net on 7242 kHz in Colorado: nine
@@ -13,7 +16,9 @@
 #
 #   ./nvis-net.sh                          the net at 10:00 local time today (America/Denver)
 #   ./nvis-net.sh --at 08:00               in winter, 40 m NVIS opens around 09:00: expect static
-#   ./nvis-net.sh --record net.wav         to a WAV instead of the speakers (no sound card needed)
+#   ./nvis-net.sh --record net.wav         to a WAV instead of the speakers (no sound card or window)
+#   ./nvis-net.sh --audio-out "USB"        your radio's speaker/microphone devices (atmos-radio --list-audio)
+#   ./nvis-net.sh --no-radio               don't use atmos-radio: atmos-client and listen.sh
 #   ./nvis-net.sh --no-listen              no listener: connect your own client to 127.0.0.1:7374
 #   ./nvis-net.sh --install-piper          set up Piper voices (python3 venv + an 80 MB model), then run
 #
@@ -21,6 +26,7 @@
 #          America/Denver)  --port N (default 7374)  --listen-lat D --listen-lon D --listen-noise CAT
 #          --render-only (make the voice files and exit)
 #
+# atmos-radio: https://github.com/jfrancis42/atmos-radio (a .deb or AppImage on its releases page).
 # Needs: bash, g++ and make (builds atmos-server and atmos-client on first run; libcurl development
 # files for live space weather, else it builds without them), sox, and a voice: Piper (--install-piper,
 # needs python3 with venv) or espeak-ng. To play live: pw-play, paplay or aplay. See the README.
@@ -34,9 +40,12 @@ CLIENT_BIN=$ROOT/examples/atmos-client
 if [ ! -f "$ROOT/server/Makefile" ]; then
 	SERVER_BIN=$(command -v atmos-server || echo "$SERVER_BIN"); CLIENT_BIN=$(command -v atmos-client || echo "$CLIENT_BIN")
 fi
+# atmos-radio: installed, or built in a checkout beside atmos's
+RADIO_BIN=$(command -v atmos-radio || true)
+[ -n "$RADIO_BIN" ] || { [ -x "$ROOT/../atmos-radio/atmos-radio" ] && RADIO_BIN=$ROOT/../atmos-radio/atmos-radio; }
 
 NET=$HERE/douglas-county.net KHZ=7242 AT=10:00 DATE= TZ_NAME=America/Denver PORT=7374
-LISTEN=1 RECORD= RENDER_ONLY=0 INSTALL_PIPER=0 LLAT=39.39 LLON=-104.75 LNOISE=rural
+LISTEN=1 RECORD= RENDER_ONLY=0 INSTALL_PIPER=0 LLAT=39.39 LLON=-104.75 LNOISE=rural USE_RADIO=1 AIN= AOUT=
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--net) NET=$2; shift ;;
@@ -46,18 +55,26 @@ while [ $# -gt 0 ]; do
 	--tz) TZ_NAME=$2; shift ;;
 	--port) PORT=$2; shift ;;
 	--no-listen) LISTEN=0 ;;
+	--no-radio) USE_RADIO=0 ;;
+	--audio-in) AIN=$2; shift ;;
+	--audio-out) AOUT=$2; shift ;;
 	--record) RECORD=$2; shift ;;
 	--listen-lat) LLAT=$2; shift ;;
 	--listen-lon) LLON=$2; shift ;;
 	--listen-noise) LNOISE=$2; shift ;;
 	--render-only) RENDER_ONLY=1 ;;
 	--install-piper) INSTALL_PIPER=1 ;;
-	-h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+	-h|--help) sed -n '2,32p' "$0"; exit 0 ;;
 	*) echo "nvis-net.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
 	esac
 	shift
 done
 [ -f "$NET" ] || { echo "nvis-net.sh: no net file $NET" >&2; exit 2; }
+[ -n "$RADIO_BIN" ] || USE_RADIO=0
+# atmos-radio stations: the band's segment runs centre-1.5 .. centre+3.3 kHz, so an LSB dial on $KHZ needs
+# the centre 1.5 kHz below it (the passband, $KHZ-2.7 .. $KHZ-0.3, then sits inside the segment)
+SERVER_KHZ=$KHZ
+[ $USE_RADIO = 1 ] && SERVER_KHZ=$(awk -v k="$KHZ" 'BEGIN{print k - 1.5}')
 command -v sox >/dev/null && command -v soxi >/dev/null || { echo "nvis-net.sh: needs sox (the sox package)" >&2; exit 1; }
 
 DATA=${XDG_DATA_HOME:-$HOME/.local/share}/atmos/nvis-net
@@ -151,18 +168,39 @@ cleanup() {
 trap 'cleanup; exit 130' INT TERM
 trap cleanup EXIT
 
-"$SERVER_BIN" --khz "$KHZ" --utc "$UTC" --wx swpc --cache "${XDG_CACHE_HOME:-$HOME/.cache}/atmos" --bind 127.0.0.1 --port "$PORT" > "$CACHE/server.log" 2>&1 &
+"$SERVER_BIN" --khz "$SERVER_KHZ" --utc "$UTC" --wx swpc --cache "${XDG_CACHE_HOME:-$HOME/.cache}/atmos" --bind 127.0.0.1 --port "$PORT" > "$CACHE/server.log" 2>&1 &
 SERVER_PID=$!
 sleep 2
 kill -0 $SERVER_PID 2>/dev/null || { echo "nvis-net.sh: atmos-server did not start:" >&2; cat "$CACHE/server.log" >&2; exit 1; }
 echo "Band: $KHZ kHz, $DATE $AT $TZ_NAME ($UTC UTC), $(grep -o 'SFI [0-9]*' "$CACHE/server.log" | head -1)."
 
-if [ $LISTEN = 1 ]; then
+if [ $LISTEN = 1 ] && [ $USE_RADIO = 1 ]; then
+	R=("$RADIO_BIN" --server "127.0.0.1:$PORT" --call LISTENER --lat "$LLAT" --lon "$LLON" --noise "$LNOISE"
+	   --antenna dipole --power 5 --mode lsb --khz "$KHZ")
+	if [ -n "$RECORD" ]; then
+		R+=(--headless --duration 86400 --rec "$RECORD")   # stopped when the net closes
+	else
+		# no display in this shell (ssh, tmux): use the desktop session's, if there is one
+		export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+		if [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+			W=$(ls "$XDG_RUNTIME_DIR" 2>/dev/null | grep -m1 -x "wayland-[0-9]*")
+			if [ -n "$W" ]; then export WAYLAND_DISPLAY=$W; elif [ -e /tmp/.X11-unix/X0 ]; then export DISPLAY=:0; fi
+		fi
+		[ -n "$AIN" ] && R+=(--in "$AIN"); [ -n "$AOUT" ] && R+=(--out "$AOUT")
+	fi
+	"${R[@]}" > "$CACHE/radio.log" 2>&1 &
+	LISTEN_PID=$!
+	sleep 3
+	kill -0 $LISTEN_PID 2>/dev/null || { echo "nvis-net.sh: atmos-radio did not start:" >&2; tail -5 "$CACHE/radio.log" >&2; exit 1; }
+	echo "Your radio is open on $KHZ kHz LSB at $LLAT, $LLON${RECORD:+, recording to $RECORD}. The net starts in 5 seconds."
+elif [ $LISTEN = 1 ]; then
 	L=("$HERE/listen.sh" --port "$PORT" --lat "$LLAT" --lon "$LLON" --noise "$LNOISE")
 	[ -n "$RECORD" ] && L+=(--record "$RECORD")
 	"${L[@]}" &
 	LISTEN_PID=$!
 	echo "Listening at $LLAT, $LLON${RECORD:+, recording to $RECORD}. The net starts in 5 seconds."
+elif [ $USE_RADIO = 1 ]; then
+	echo "Connect a radio to 127.0.0.1:$PORT, $KHZ kHz LSB. The net starts in 10 seconds."; sleep 5
 else
 	echo "Connect a client to 127.0.0.1:$PORT. The net starts in 10 seconds."; sleep 5
 fi
@@ -174,9 +212,17 @@ for i in "${!KIND[@]}"; do
 	if [ "${KIND[$i]}" = pause ]; then echo "  (net control waits ${LEN[$i]} s)"; sleep "${LEN[$i]}"; continue; fi
 	k=${ARG[$i]} l=${LEN[$i]}
 	printf '  %-7s %-13s %3s W  %-10s (%.0f s)\n' "${CALL[$k]}" "${TOWN[$k]}" "${WATTS[$k]}" "${ANT[$k]}" "$l"
-	"$CLIENT_BIN" --port "$PORT" --call "${CALL[$k]}" --lat "${LAT[$k]}" --lon "${LON[$k]}" --antenna "${ANT[$k]}" \
-		--tx-w "${WATTS[$k]}" --keying ptt --send "${FILE[$i]}" --tx-at 0.3 --no-reconnect \
-		--duration "$(awk -v l=$l 'BEGIN{print l + 0.8}')" > /dev/null 2>&1 &
+	if [ $USE_RADIO = 1 ]; then
+		# an SSB transmitter: the voice goes through atmos-radio's microphone leveller and LSB modulator
+		"$RADIO_BIN" --server "127.0.0.1:$PORT" --call "${CALL[$k]}" --lat "${LAT[$k]}" --lon "${LON[$k]}" \
+			--antenna "${ANT[$k]}" --power "${WATTS[$k]}" --mode lsb --khz "$KHZ" --tx-wav "${FILE[$i]}" \
+			--headless --ptt-at 0.3 --ptt-len "$l" --duration "$(awk -v l=$l 'BEGIN{print l + 0.8}')" \
+			--tot "$(awk -v l=$l 'BEGIN{print l + 10}')" > /dev/null 2>&1 &
+	else
+		"$CLIENT_BIN" --port "$PORT" --call "${CALL[$k]}" --lat "${LAT[$k]}" --lon "${LON[$k]}" --antenna "${ANT[$k]}" \
+			--tx-w "${WATTS[$k]}" --keying ptt --send "${FILE[$i]}" --tx-at 0.3 --no-reconnect \
+			--duration "$(awk -v l=$l 'BEGIN{print l + 0.8}')" > /dev/null 2>&1 &
+	fi
 	TX_PID=$!
 	# an over that lost its connection ends (--no-reconnect); belt and braces: never wait past its length + 10 s
 	( sleep "$(awk -v l=$l 'BEGIN{print l + 10}')"; kill "$TX_PID" 2>/dev/null ) & WD_PID=$!
@@ -186,3 +232,6 @@ for i in "${!KIND[@]}"; do
 done
 echo "The net is closed."
 sleep 2   # the last over's tail
+if [ $USE_RADIO = 1 ] && [ -n "$LISTEN_PID" ] && [ -z "$RECORD" ] && kill -0 "$LISTEN_PID" 2>/dev/null; then
+	echo "Close the radio window when you're done."; wait "$LISTEN_PID"; LISTEN_PID=
+fi

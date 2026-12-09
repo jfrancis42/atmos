@@ -109,6 +109,9 @@ cd examples/nvis-net && ./nvis-net.sh            # 13 minutes, to your speakers
 ./nvis-net.sh --record net.wav                   # or to a WAV file
 ```
 
+With [atmos-radio](https://github.com/jfrancis42/atmos-radio) installed, every station is a simulated SSB
+transceiver and yours opens with its waterfall; without it, a plain receiver plays the band.
+
 With the atmos `.deb` or AppImage it is installed too (`atmos-*.AppImage nvis-net`). Details, options and
 the packages it needs: *Demo: a simulated 40 m NVIS net* below.
 
@@ -354,19 +357,26 @@ cd examples/nvis-net
 ./nvis-net.sh                      # the net at 10:00 local (America/Denver) today, to your speakers
 ./nvis-net.sh --install-piper      # the same with natural voices (first run sets up Piper, ~80 MB)
 ./nvis-net.sh --at 08:00           # December: 40 m NVIS has not opened yet; expect static
-./nvis-net.sh --record net.wav     # to a WAV instead of the speakers (no sound card needed)
+./nvis-net.sh --record net.wav     # to a WAV instead of the speakers (no sound card or window)
+./nvis-net.sh --no-radio           # without atmos-radio: atmos-client sends, listen.sh plays the raw band
 ```
 
 - **The band** is modelled at the time you choose (`--at`, `--date`, `--tz`), with live space weather from
   NOAA SWPC (cached; offline falls back to the cache, then to defaults). In winter the model opens 40 m
   NVIS around 09:00 and closes it around 17:00 local, which is why the default is 10:00.
-- **The listener** is `listen.sh`, a receive-only station (call `N0CALL`, Franktown by default) that plays
-  what it hears through PipeWire, PulseAudio or ALSA. It also works on its own against any atmos server:
+- **The radios:** with [atmos-radio](https://github.com/jfrancis42/atmos-radio) installed (or built in a
+  checkout beside atmos), every station is an atmos-radio on 7242 kHz LSB, and yours (call `LISTENER`,
+  Franktown by default) opens with its front panel and waterfall: a real SSB receiver with its filter and
+  AGC, which is what makes the static sound right under a strong voice. `--audio-in` / `--audio-out` pick
+  its sound devices. Close the window after the net to end the script.
+- **Without atmos-radio** (or `--no-radio`) the listener is `listen.sh`, a receive-only station (call
+  `N0CALL`) that plays the raw band through PipeWire, PulseAudio or ALSA, with a simple AGC (`atmos-client
+  --agc`). It also works on its own against any atmos server:
   `./listen.sh --host atmos.example.org --port 8080 --lat 39.74 --lon -104.99 --noise business`.
 - **Your own net:** the stations and the script are a text file (`douglas-county.net`: one `STATION|...`
   line per station, then one line per transmission). Pass yours with `--net FILE`.
-- **The voices** are not processed by a radio model: each station's speech goes into the segment
-  band-limited to 300–2700 Hz and compressed, like SSB audio, and the listener hears it through the
+- **The voices** are band-limited to 300–2700 Hz and compressed, like SSB audio. With atmos-radio each one
+  then goes through a transmitter's microphone leveller and LSB modulator; the listener hears it through the
   simulated band (fading, noise, static).
 - **The signal reports** the stations give each other are written into the net file, chosen from the
   model's predicted signal-to-noise between each pair. They are not measured live.
