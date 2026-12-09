@@ -25,7 +25,11 @@ if [ -n "${APPIMAGETOOL:-}" ]; then cp "$APPIMAGETOOL" "$tools/appimagetool"; el
 chmod +x "$tools"/*
 "$PODMAN" run --rm --platform linux/$DEB_ARCH -e VER="$ver" -e DEB_ARCH="$DEB_ARCH" -e AI_ARCH="$AI_ARCH" -v "$here:/src/atmos" -v "$tools:/tools:ro" docker.io/library/ubuntu:22.04 bash -euo pipefail -c '
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq build-essential libcurl4-openssl-dev file >/dev/null
+apt-get update -qq && apt-get install -y -qq build-essential libcurl4-openssl-dev file squashfs-tools python3 >/dev/null
+# linuxdeploy and appimagetool are AppImages; unpack them (squashfs after the ELF runtime) and run the unpacked
+# copies: under qemu-user-static an AppImage does not start (its "AI" marker in the ELF header defeats binfmt).
+xai() { off=$(python3 -c "import sys,struct; h=open(sys.argv[1],\"rb\").read(64); print(struct.unpack(\"<Q\",h[40:48])[0]+struct.unpack(\"<H\",h[58:60])[0]*struct.unpack(\"<H\",h[60:62])[0])" "$1"); unsquashfs -q -n -o "$off" -d "$2" "$1" >/dev/null; }
+xai /tools/linuxdeploy /opt/linuxdeploy; xai /tools/appimagetool /opt/appimagetool
 b=$(mktemp -d); cp -a /src/atmos/. "$b"/; cd "$b"; rm -rf .git dist
 make -s -C server clean >/dev/null 2>&1 || true; rm -f examples/atmos-client examples/proptable
 make -s -C server; make -s -C examples atmos-client proptable
@@ -36,14 +40,14 @@ cp server/atmos-server examples/atmos-client examples/proptable $a/usr/bin/
 cp -a examples/nvis-net examples/python $S/examples/; find $S -name "__pycache__" -prune -exec rm -rf {} +
 cp README.md LICENSE $D/; cp -a docs $D/
 export APPIMAGE_EXTRACT_AND_RUN=1 ARCH=$AI_ARCH
-/tools/linuxdeploy --appdir $a -e $a/usr/bin/atmos-server -e $a/usr/bin/atmos-client -e $a/usr/bin/proptable \
+/opt/linuxdeploy/AppRun --appdir $a -e $a/usr/bin/atmos-server -e $a/usr/bin/atmos-client -e $a/usr/bin/proptable \
 	-d packaging/atmos.desktop -i packaging/atmos.png --custom-apprun packaging/AppRun >/dev/null
 # the licence of every library linuxdeploy bundled (from the Ubuntu package it came from)
 for l in $a/usr/lib/*.so*; do
 	p=$(dpkg -S "$(basename "$l")" 2>/dev/null | head -1 | cut -d: -f1) || true
 	[ -n "$p" ] && [ -f /usr/share/doc/$p/copyright ] && { mkdir -p $a/usr/share/doc/$p; cp /usr/share/doc/$p/copyright $a/usr/share/doc/$p/; }
 done
-cd $b && /tools/appimagetool $a /src/atmos/dist/atmos-${VER}-${AI_ARCH}.AppImage >/dev/null 2>&1
+cd $b && /opt/appimagetool/AppRun $a /src/atmos/dist/atmos-${VER}-${AI_ARCH}.AppImage >/dev/null 2>&1
 chown -R --reference=/src/atmos/README.md /src/atmos/dist
 '
 ls -la "$here/dist"
