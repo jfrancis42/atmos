@@ -1892,8 +1892,9 @@ struct Web {
 		r.status = 101;
 		r.headers = {{"Upgrade", "websocket"}, {"Connection", "Upgrade"}, {"Sec-WebSocket-Accept", ws::accept_key(key)}};
 		Shared *shp = &sh;
-		r.upgrade = [shp, c](int fd, const std::string &left, const std::string &peer) {
-			{ std::lock_guard<std::mutex> lk(shp->att_mu); shp->attach_q.push_back(Shared::Attach{fd, c, left, peer}); }
+		const std::string client = rq.peer;   // the X-Forwarded-For client behind a trusted proxy, not the proxy
+		r.upgrade = [shp, c, client](int fd, const std::string &left, const std::string &) {
+			{ std::lock_guard<std::mutex> lk(shp->att_mu); shp->attach_q.push_back(Shared::Attach{fd, c, left, client}); }
 			shp->wake_io();
 		};
 		return r;
