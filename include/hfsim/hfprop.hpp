@@ -397,7 +397,14 @@ inline double ground_factor(std::complex<double> R, double elev_deg, double h_m,
 	const double ph = 2.0 * (2 * M_PI / lam_m) * h_m * std::sin(deg2rad(elev_deg));
 	return std::norm(1.0 + R * std::polar(1.0, -ph));
 }
-inline double wrap180(double a) { while (a > 180) a -= 360; while (a < -180) a += 360; return a; }
+// to (-180, 180]: fmod, never a loop (a huge or non-finite angle used to spin here for ever)
+inline double wrap180(double a)
+{
+	if (!std::isfinite(a)) return 0;
+	a = std::fmod(a, 360.0);
+	if (a > 180) a -= 360; else if (a <= -180) a += 360;
+	return a;
+}
 }  // namespace detail
 
 // Antenna power gain (dBi) at elevation elev_deg toward bearing brg_deg; partner_brg_deg is the short-path

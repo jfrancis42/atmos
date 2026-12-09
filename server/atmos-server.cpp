@@ -15,6 +15,7 @@
 //
 // Protocol: include/atmos/proto.hpp and docs/server.md. Build: server/Makefile. Run --help for options.
 #include <arpa/inet.h>
+#include <pwd.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -134,6 +135,10 @@ struct Config {
 	std::string web_user, web_password;// HTTP Basic login for the page and the admin API
 	bool web_public_reads = false;     // with a login: the page and GET /api/state stay open
 	std::string station_password;      // non-empty: POST /api/stations needs X-Atmos-Station-Password
+	std::vector<std::string> trusted_proxies;   // --trusted-proxy: their X-Forwarded-For names the client
+	std::vector<std::string> allowed_hosts;     // --allowed-host: names the API may be reached by (DNS rebinding)
+	int max_per_address = 4;           // live stations one client address may register (0 = no limit)
+	double restart_min_s = 10;         // least time between two disruptive changes (frequency, restart)
 	std::string tx_password;           // non-empty: a station transmits only if it registered with X-Atmos-TX-Password
 	                                   // (or the admin credentials); without it, it is receive-only
 	double station_grace_s = 30;       // a station whose audio WebSocket stays closed this long is removed
@@ -187,12 +192,13 @@ static long now_ms() { return long(std::chrono::duration_cast<std::chrono::milli
 struct Client {
 	int id = -1;
 	std::string token;                  // the station's session token (X-Atmos-Station-Token, ws ?token=)
+	std::string reg_addr;               // the client address that registered it (per-address limit)
 	std::string call;                   // fixed for the life of the registration
 	// the station's settings: written by the web thread before the station is published, then mixer-only;
 	// a PATCH goes through `want_*` and the mixer copies it at its next tick
 	Station st;
-	bool ptt_only = false;
-	bool interference = true;
+	std::atomic<bool> ptt_only{false};      // atomic: the I/O thread reads them for the welcome event
+	std::atomic<bool> interference{true};
 	bool tx_ok = true;                  // may transmit (set at registration from --tx-password, then fixed)
 	std::atomic<bool> dead{false};      // removed
 	std::mutex why_mu;
@@ -426,7 +432,14 @@ static bool parse_antenna(const Json &j, Antenna &a, std::string &err)
 	if (j.has("fb_db")) a.fb_db = j["fb_db"].number_or(a.fb_db);
 	if (j.has("azimuth_deg")) a.azimuth_deg = j["azimuth_deg"].number_or(a.azimuth_deg);
 	if (j.has("efficiency_db")) a.efficiency_db = j["efficiency_db"].number_or(a.efficiency_db);
-	if (a.height_m < 0 || a.height_m > 300) { err = "antenna height_m out of range (0-300)"; return false; }
+	// every number in range (a huge azimuth used to hang the mixer; a huge gain put a station at the S/N cap
+	// everywhere); !(x >= lo && x <= hi) also catches NaN
+	auto in = [](double x, double lo, double hi) { return x >= lo && x <= hi; };
+	if (!in(a.height_m, 0, 300)) { err = "antenna height_m out of range (0-300)"; return false; }
+	if (!in(a.gain_dbi, -10, 25)) { err = "antenna gain_dbi out of range (-10 to 25 dBi)"; return false; }
+	if (!in(a.fb_db, 0, 60)) { err = "antenna fb_db out of range (0-60 dB)"; return false; }
+	if (!in(a.azimuth_deg, -360, 360)) { err = "antenna azimuth_deg out of range (-360 to 360)"; return false; }
+	if (!in(a.efficiency_db, -30, 0)) { err = "antenna efficiency_db out of range (-30 to 0 dB)"; return false; }
 	return true;
 }
 
@@ -446,8 +459,8 @@ static bool parse_station(const Json &j, StationFields &f, bool partial, std::st
 		for (auto *k : known) ok = ok || kv.first == k;
 		if (!ok) { err = "unknown field '" + kv.first + "'"; return false; }
 	}
-	if (j.has("rate") && int(j["rate"].number_or(0)) != proto::kRate) { err = "rate: only 9600 Hz audio is supported"; return false; }
-	if (j.has("proto") && int(j["proto"].number_or(0)) != proto::kVersion) { err = "proto: this server speaks protocol 2"; return false; }
+	if (j.has("rate") && j["rate"].number_or(0) != double(proto::kRate)) { err = "rate: only 9600 Hz audio is supported"; return false; }
+	if (j.has("proto") && j["proto"].number_or(0) != double(proto::kVersion)) { err = "proto: this server speaks protocol 2"; return false; }
 	if (!partial || j.has("call")) {
 		if (partial) { err = "call cannot be changed: delete the station and register again"; return false; }
 		std::string call = j["call"].string_or("");
@@ -462,7 +475,7 @@ static bool parse_station(const Json &j, StationFields &f, bool partial, std::st
 	if (!partial || j.has("lat") || j.has("lon")) {
 		if (!j["lat"].is_num() || !j["lon"].is_num()) { err = "lat and lon are required together (numbers, degrees)"; return false; }
 		f.st.lat = j["lat"].num; f.st.lon = j["lon"].num;
-		if (f.st.lat < -90 || f.st.lat > 90 || f.st.lon < -180 || f.st.lon > 180) { err = "lat/lon out of range"; return false; }
+		if (!(f.st.lat >= -90 && f.st.lat <= 90 && f.st.lon >= -180 && f.st.lon <= 180)) { err = "lat/lon out of range"; return false; }
 	}
 	if (!partial || j.has("noise"))
 		if (!parse_noise(j["noise"].string_or(partial ? "" : "residential"), f.st.noise)) { err = "noise must be business|residential|rural|quiet"; return false; }
@@ -1432,6 +1445,10 @@ struct Web {
 	std::chrono::steady_clock::time_point last_restart{};
 	bool restarted = false;
 	Json last_restart_json;              // null until a band restart
+	// failed credentials per client address (HTTP thread only): 10 in 5 minutes -> 429 for 5 minutes
+	struct Fails { int n = 0; double first = 0, blocked_until = 0, last_log = 0; long refused = 0; };
+	std::map<std::string, Fails> fails;
+	bool xff_warned = false;
 
 	void save_propagation()
 	{
@@ -1482,8 +1499,10 @@ struct Web {
 		j.set("last_restart", last_restart_json);
 		{
 			std::lock_guard<std::mutex> lk(sh.state.mu);
-			j.set("state_file", sh.state.path.empty() ? Json() : Json(Json::object().set("path", sh.state.path)
-			                        .set("error", sh.state.error.empty() ? Json() : Json(sh.state.error))));
+			// the path and its error name directories on the server: only for the admin (and with no credentials set)
+			const bool priv = exact || !admin_on();
+			j.set("state_file", sh.state.path.empty() ? Json() : Json(Json::object().set("path", priv ? Json(sh.state.path) : Json())
+			                        .set("ok", sh.state.error.empty()).set("error", sh.state.error.empty() || !priv ? Json() : Json(sh.state.error))));
 		}
 
 		Json clk = Json::object();
@@ -1517,7 +1536,11 @@ struct Web {
 		};
 		sj.set("sfi", swv(sw.sfi)).set("kp", swv(sw.kp)).set("ssn", swv(sw.ssn));
 		Json nj = Json::array();
-		for (auto &n : notes) nj.push(n);
+		for (std::string n : notes) {   // the cache path names the server's home directory: not for anonymous readers
+			if (!(exact || !admin_on()))
+				for (size_t at; !cfg.cache_dir.empty() && (at = n.find(cfg.cache_dir)) != std::string::npos;) n.replace(at, cfg.cache_dir.size(), "<cache>");
+			nj.push(n);
+		}
 		sj.set("notes", nj);
 		wx.set("swpc", sj);
 		j.set("wx", wx);
@@ -1606,7 +1629,22 @@ struct Web {
 	bool bearer_ok(const http::Request &rq) const
 	{
 		if (cfg.web_token.empty()) return false;
-		return ct_equal(rq.header("authorization"), "Bearer " + cfg.web_token);
+		const std::string &h = rq.header("authorization");
+		return h.size() > 7 && http::lower(h.substr(0, 7)) == "bearer " && ct_equal(http::trim(h.substr(7)), cfg.web_token);
+	}
+	// the Host a change came for: an IP literal, localhost, or a name from --allowed-host
+	bool host_ok(const http::Request &rq) const
+	{
+		std::string h = http::lower(rq.header("host"));
+		if (h.empty()) return true;   // HTTP/1.0 without Host: not a browser
+		if (h[0] == '[') return true;   // IPv6 literal
+		const size_t colon = h.rfind(':');
+		if (colon != std::string::npos) h = h.substr(0, colon);
+		in_addr a4;
+		if (::inet_pton(AF_INET, h.c_str(), &a4) == 1) return true;
+		if (h == "localhost" || (h.size() > 10 && h.compare(h.size() - 10, 10, ".localhost") == 0)) return true;
+		for (auto &n : cfg.allowed_hosts) if (http::lower(n) == h) return true;
+		return false;
 	}
 	bool admin_ok(const http::Request &rq) const { return !admin_on() || basic_ok(rq) || bearer_ok(rq); }
 	// exact station positions: only for a request that actually presents the admin credentials (with none
@@ -1620,7 +1658,15 @@ struct Web {
 		// the page asks with its own dialog (it sends X-Atmos-UI): a Basic challenge would make the browser ask too
 		if (login_on()) r.headers.push_back({"WWW-Authenticate", rq.header("x-atmos-ui").empty() ? "Basic realm=\"atmos\", charset=\"UTF-8\"" : "AtmosLogin realm=\"atmos\""});
 		else r.headers.push_back({"WWW-Authenticate", "Bearer realm=\"atmos\""});
-		if (change) logf("web: refused a change from %s (no or wrong credentials)", rq.peer.c_str());
+		if (change) {   // at most one line per address per 10 s, with a count (a guessing run must not fill the log)
+			Fails &f = fails[rq.peer];
+			f.refused++;
+			const double now = mono_s();
+			if (now - f.last_log >= 10) {
+				logf("web: refused a change from %s (no or wrong credentials; %ld refused since the last line)", rq.peer.c_str(), f.refused);
+				f.last_log = now; f.refused = 0;
+			}
+		}
 		return r;
 	}
 
@@ -1733,6 +1779,7 @@ struct Web {
 		}
 		auto c = std::make_shared<Client>();
 		c->tx_ok = tx_ok;
+		c->reg_addr = rq.peer;
 		c->call = f.call; c->st = f.st; c->ptt_only = f.ptt_only; c->interference = f.interference && cfg.interference;
 		c->want_st = f.st; c->want_ptt_only = f.ptt_only; c->want_interference = f.interference;
 		c->token = random_token();
@@ -1743,6 +1790,12 @@ struct Web {
 			for (auto &r : sh.registry) if (!r->dead) {
 				live++;
 				if (r->call == f.call) return error(409, "call sign " + f.call + " is already on the frequency (DELETE it first, or wait for it to time out)");
+			}
+			if (cfg.max_per_address > 0 && !exact_ok(rq)) {
+				int mine = 0;
+				for (auto &r : sh.registry) if (!r->dead && r->reg_addr == rq.peer) mine++;
+				if (mine >= cfg.max_per_address)
+					return error(429, "this address already has " + std::to_string(mine) + " stations registered (limit " + std::to_string(cfg.max_per_address) + ")");
 			}
 			if (live >= cfg.max_stations) {
 				http::Response r = error(503, "server full (" + std::to_string(cfg.max_stations) + " stations)");
@@ -1981,8 +2034,8 @@ struct Web {
 	}
 
 	// POST /api/frequency and POST /api/restart: a band restart (docs/api.md). Disruptive by design: every
-	// station is disconnected, so it needs "confirm": true, and restarts are at most one per kRestartGap.
-	static constexpr int kRestartGapS = 3;
+	// station is disconnected, so it needs "confirm": true, and restarts are at most one per
+	// --restart-min-interval (default 10 s: a script restarting in a loop would otherwise keep the band down).
 	http::Response band_restart(const http::Request &rq, bool frequency)
 	{
 		Json j;
@@ -2023,9 +2076,11 @@ struct Web {
 			return json(409, e);
 		}
 		const auto now = std::chrono::steady_clock::now();
-		if (restarted && now - last_restart < std::chrono::seconds(kRestartGapS)) {
-			http::Response r = error(429, "a band restart ran less than " + std::to_string(kRestartGapS) + " s ago; wait and try again");
-			r.headers.push_back({"Retry-After", std::to_string(kRestartGapS)});
+		const double since = std::chrono::duration<double>(now - last_restart).count();
+		if (restarted && since < cfg.restart_min_s) {
+			const int wait = int(std::ceil(cfg.restart_min_s - since));
+			http::Response r = error(429, "a band restart ran " + std::to_string(int(since)) + " s ago; wait " + std::to_string(wait) + " s and try again");
+			r.headers.push_back({"Retry-After", std::to_string(wait)});
 			return r;
 		}
 		restarted = true; last_restart = now;
@@ -2046,6 +2101,42 @@ struct Web {
 		Json st = state(exact_ok(rq));
 		st.set("changed", true).set("disconnected", dropped);
 		return json(200, st);
+	}
+
+	static double mono_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+	// Every request: a client that keeps failing credentials is held off (429) for 5 minutes after 10
+	// failures in 5 minutes, so passwords and tokens cannot be guessed at line rate.
+	http::Response guarded(const http::Request &rq)
+	{
+		const double now = mono_s();
+		if (rq.via.empty() && !rq.header("x-forwarded-for").empty() && !xff_warned) {   // behind a proxy we were not told about
+			xff_warned = true;
+			logf("web: WARNING: requests from %s carry X-Forwarded-For, but it is not a --trusted-proxy: every client behind it counts "
+			     "as %s (one guesser locks everyone out, and the per-address limits apply to all of them together). Add --trusted-proxy %s.",
+			     rq.peer.c_str(), rq.peer.c_str(), rq.peer.c_str());
+		}
+		if (fails.size() > 4096)   // forget the old ones
+			for (auto it = fails.begin(); it != fails.end();) it = (it->second.blocked_until < now && now - it->second.first > 300) ? fails.erase(it) : std::next(it);
+		auto it = fails.find(rq.peer);
+		if (it != fails.end() && it->second.blocked_until > now) {
+			http::Response r = error(429, "too many failed logins from your address; try again later");
+			r.headers.push_back({"Retry-After", std::to_string(int(std::ceil(it->second.blocked_until - now)))});
+			return r;
+		}
+		http::Response r = handle(rq);
+		const bool creds = !rq.header("authorization").empty() || !rq.header("x-atmos-station-password").empty() ||
+		                   !rq.header("x-atmos-tx-password").empty() || !rq.header("x-atmos-station-token").empty() ||
+		                   rq.query.find("token=") != std::string::npos;
+		if (r.status == 401 && creds) {
+			Fails &f = fails[rq.peer];
+			if (now - f.first > 300) { f.n = 0; f.first = now; }
+			if (++f.n >= 10) {
+				f.blocked_until = now + 300;
+				logf("web: %s failed credentials %d times in 5 minutes: held off for 5 minutes", rq.peer.c_str(), f.n);
+				f.n = 0; f.first = now;
+			}
+		}
+		return r;
 	}
 
 	http::Response handle(const http::Request &rq)
@@ -2098,6 +2189,9 @@ struct Web {
 		if (admin_path) {
 			if (rq.method != "POST") return only("POST");
 			if (!admin_ok(rq)) return unauthorized(rq, true);
+			if (!admin_on() && !host_ok(rq))   // DNS rebinding: a web page cannot drive an open server through a name of its own
+				return error(421, "this server takes changes only through its address, localhost or a name given with --allowed-host "
+				                  "(the request came for '" + rq.header("host").substr(0, 100) + "')");
 			// JSON only: a cross-site form cannot send this type without a CORS preflight, which is never answered
 			if (http::lower(rq.header("content-type")).compare(0, 16, "application/json") != 0)
 				return error(415, "send the request with Content-Type: application/json");
@@ -2254,6 +2348,15 @@ static void usage()
 	    "                        with only a token, reads stay open and changes need it.\n"
 	    "  --station-password P  registering a station needs \"X-Atmos-Station-Password: P\" (also\n"
 	    "                        $ATMOS_STATION_PASSWORD). A station's own requests use its session token.\n"
+	    "  --trusted-proxy ADDR  a reverse proxy (nginx) at ADDR: its X-Forwarded-For names the client (for\n"
+	    "                        logs and the per-address limits), and it is exempt from the per-address\n"
+	    "                        connection limit. Repeatable. Without it every client behind a proxy\n"
+	    "                        counts as the proxy.\n"
+	    "  --allowed-host NAME   with no login or token set, changes are taken only through an IP address,\n"
+	    "                        localhost or a NAME given here (stops DNS rebinding). Repeatable.\n"
+	    "  --max-per-address N   live stations one client address may register (default 4; 0 = no limit;\n"
+	    "                        the admin login/token is exempt)\n"
+	    "  --restart-min-interval S  least seconds between two band restarts or frequency changes (default 10)\n"
 	    "  --tx-password P       anyone may register and listen, but a station transmits only if it\n"
 	    "                        registered with \"X-Atmos-TX-Password: P\" (or the admin login/token);\n"
 	    "                        without it, it is receive-only (also $ATMOS_TX_PASSWORD)\n"
@@ -2322,6 +2425,10 @@ int main(int argc, char **argv)
 		else if (a == "--web-public-reads") cfg.web_public_reads = true;
 		else if (a == "--station-password") cfg.station_password = need(i);
 		else if (a == "--tx-password") cfg.tx_password = need(i);
+		else if (a == "--trusted-proxy") cfg.trusted_proxies.push_back(need(i));
+		else if (a == "--allowed-host") cfg.allowed_hosts.push_back(need(i));
+		else if (a == "--max-per-address") cfg.max_per_address = std::atoi(need(i));
+		else if (a == "--restart-min-interval") cfg.restart_min_s = std::atof(need(i));
 		else if (a == "--station-grace") cfg.station_grace_s = std::atof(need(i));
 		else if (a == "--no-web") cfg.web = false;
 		else if (a == "--state") state_path = need(i);
@@ -2365,6 +2472,8 @@ int main(int argc, char **argv)
 	if (cfg.start_now) cfg.start_utc = wall_utc();
 	if (cfg.cache_dir.empty()) {
 		const char *x = std::getenv("XDG_CACHE_HOME"), *h = std::getenv("HOME");
+		if (!h || !*h) { const passwd *pw = ::getpwuid(::getuid()); h = pw && pw->pw_dir && *pw->pw_dir ? pw->pw_dir : nullptr; }
+		if (!(x && *x) && !h) { std::fprintf(stderr, "atmos-server: no home directory to cache in: give --cache DIR\n"); return 2; }
 		cfg.cache_dir = x && *x ? std::string(x) + "/atmos" : std::string(h ? h : "/tmp") + "/.cache/atmos";
 		if (!(x && *x) && h) ::mkdir((std::string(h) + "/.cache").c_str(), 0755);
 	}
@@ -2426,10 +2535,12 @@ int main(int argc, char **argv)
 
 	std::thread io([&] { io_thread(cfg, sh); });
 	std::thread wx([&] { wx_thread(cfg, sh); });
-	Web web{cfg, sh, wall_utc(), {}, {}, false, Json()};
+	Web web{cfg, sh, wall_utc(), {}, {}, false, Json(), {}, false};
 	auto wlog = [](const std::string &m) { logf("%s", m.c_str()); };
 	std::thread wt([&, wlog] {
-		atmos::http::serve(lfd, [&](const atmos::http::Request &rq) { return web.handle(rq); }, atmos::http::Options(), g_stop, wlog);
+		atmos::http::Options ho;
+		ho.trusted_proxies = cfg.trusted_proxies;
+		atmos::http::serve(lfd, [&](const atmos::http::Request &rq) { return web.guarded(rq); }, ho, g_stop, wlog);
 	});
 
 	Mixer mx(cfg, sh, cfg.threads);

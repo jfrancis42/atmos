@@ -188,12 +188,24 @@ private:
 		if (c == 't') { expect(s, i, "true"); return Json(true); }
 		if (c == 'f') { expect(s, i, "false"); return Json(false); }
 		if (c == 'n') { expect(s, i, "null"); return Json(); }
-		// number
-		const char *b = s.c_str() + i;
-		char *e = nullptr;
-		const double v = std::strtod(b, &e);
-		if (e == b) throw std::runtime_error("json: bad value");
-		i += size_t(e - b);
+		// number: the JSON grammar only (-?(0|[1-9]d*)(.d+)?([eE][+-]?d+)?), never NaN, Infinity or hex,
+		// which strtod would also accept; and the value must be finite (1e400 is refused, not infinity)
+		size_t k = i;
+		auto dig = [&](size_t at) { return at < s.size() && s[at] >= '0' && s[at] <= '9'; };
+		if (k < s.size() && s[k] == '-') k++;
+		if (!dig(k)) throw std::runtime_error("json: bad value");
+		if (s[k] == '0') k++; else while (dig(k)) k++;
+		if (k < s.size() && s[k] == '.') { k++; if (!dig(k)) throw std::runtime_error("json: bad number"); while (dig(k)) k++; }
+		if (k < s.size() && (s[k] == 'e' || s[k] == 'E')) {
+			k++;
+			if (k < s.size() && (s[k] == '+' || s[k] == '-')) k++;
+			if (!dig(k)) throw std::runtime_error("json: bad number");
+			while (dig(k)) k++;
+		}
+		const std::string tok = s.substr(i, k - i);
+		const double v = std::strtod(tok.c_str(), nullptr);
+		if (!std::isfinite(v)) throw std::runtime_error("json: number out of range");
+		i = k;
 		return Json(v);
 	}
 };

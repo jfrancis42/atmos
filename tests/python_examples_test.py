@@ -41,7 +41,7 @@ def start_server(extra, cache):
     env = dict(os.environ)
     for v in ("ATMOS_WEB_TOKEN", "ATMOS_WEB_USER", "ATMOS_WEB_PASSWORD", "ATMOS_STATION_PASSWORD"):
         env.pop(v, None)
-    p = subprocess.Popen([SERVER, "--bind", "127.0.0.1", "--port", "0", "--threads", "1",
+    p = subprocess.Popen([SERVER, "--bind", "127.0.0.1", "--port", "0", "--threads", "1", "--restart-min-interval", "3",
                           "--cache", cache, "--utc", "2026-12-06 18:00", "--no-es"] + extra,
                          stdout=subprocess.PIPE, stderr=None if os.environ.get("PY_TEST_VERBOSE") else subprocess.DEVNULL, env=env, text=True)
     port = int(p.stdout.readline().split()[2])
@@ -143,7 +143,7 @@ def main():
         check(rc == 0 and "already on" in out, "atmos_frequency.py to the same frequency: nothing to do")
         rc, out = run("atmos_frequency.py", "--url", url, "40000", "--yes")
         check(rc != 0 and "400" in out, "atmos_frequency.py 40000: refused (range)")
-        time.sleep(3.1)   # the server allows one band restart every 3 s
+        time.sleep(3.1)   # this test server allows one band restart every 3 s (--restart-min-interval 3)
         rc, out = run("atmos_frequency.py", "--url", url, "--restart", "--yes")
         check(rc == 0 and "restarted" in out, "atmos_frequency.py --restart --yes")
     finally:

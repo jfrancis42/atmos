@@ -67,10 +67,10 @@ struct Server {
 			::dup2(pfd[1], 1);
 			::close(pfd[0]); ::close(pfd[1]);
 			if (!std::getenv("WEB_TEST_VERBOSE")) { const int dn = ::open("/dev/null", O_WRONLY); if (dn >= 0) ::dup2(dn, 2); }
-			for (const char *v : {"ATMOS_WEB_TOKEN", "ATMOS_WEB_USER", "ATMOS_WEB_PASSWORD", "ATMOS_STATION_PASSWORD"}) ::unsetenv(v);
+			for (const char *v : {"ATMOS_WEB_TOKEN", "ATMOS_WEB_USER", "ATMOS_WEB_PASSWORD", "ATMOS_STATION_PASSWORD", "ATMOS_TX_PASSWORD"}) ::unsetenv(v);
 			for (auto &e : env) ::setenv(e.first.c_str(), e.second.c_str(), 1);
 			std::vector<std::string> args = {"../server/atmos-server", "--bind", "127.0.0.1", "--port", std::to_string(want_port), "--threads", "1",
-			                                 "--cache", cache};
+			                                 "--cache", cache, "--restart-min-interval", "3"};
 			args.insert(args.end(), extra.begin(), extra.end());
 			std::vector<char *> av;
 			for (auto &a : args) av.push_back(const_cast<char *>(a.c_str()));
@@ -124,7 +124,7 @@ struct Resp { int status = 0; std::string head, body; Json json; };
 static Resp http(int port, const std::string &method, const std::string &path, const std::string &body = "",
                  const std::string &ctype = "application/json", const std::string &extra = "")
 {
-	std::string req = method + " " + path + " HTTP/1.1\r\nHost: test\r\nConnection: close\r\n" + extra;
+	std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n" + extra;
 	if (method == "POST" || method == "PATCH") req += "Content-Type: " + ctype + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
 	req += "\r\n" + body;
 	Resp r;
@@ -548,6 +548,72 @@ int main()
 		check(r.status == 401, "wrong station password -> 401");
 		r = http(srv.web, "POST", "/api/stations", R"({"call":"K0PW","lat":1,"lon":2})", "application/json", "X-Atmos-Station-Password: letmein\r\n");
 		check(r.status == 201, "right station password -> 201");
+		srv.stop();
+	}
+	std::printf("web_test run 5: --tx-password, public positions, input limits, per-address limits, throttling\n");
+	{
+		Server srv;
+		if (!srv.start({"--web-user", "admin", "--web-password", "pw", "--web-public-reads", "--tx-password", "talk"}, cache)) { check(false, "server starts"); return 1; }
+		const std::string adm = basic("admin", "pw");
+		Resp r = http(srv.web, "POST", "/api/stations", R"({"call":"K0RX","lat":39.3912,"lon":-104.7516})");
+		check(r.status == 201 && r.json["tx_allowed"].bool_or(true) == false && r.json["station"]["tx_allowed"].bool_or(true) == false,
+		      "no TX password: registered receive-only (tx_allowed false)");
+		check(r.json["station"]["lat"].number_or(0) == 39.3912, "a station's own registration answer has its exact position");
+		r = http(srv.web, "POST", "/api/stations", R"({"call":"K0BAD","lat":1,"lon":2})", "application/json", "X-Atmos-TX-Password: nope\r\n");
+		check(r.status == 401, "wrong TX password -> 401");
+		r = http(srv.web, "POST", "/api/stations", R"({"call":"K0TX","lat":39.7392,"lon":-104.9903})", "application/json", "X-Atmos-TX-Password: talk\r\n");
+		check(r.status == 201 && r.json["tx_allowed"].bool_or(false), "right TX password: may transmit");
+		r = http(srv.web, "POST", "/api/stations", R"({"call":"K0ADM","lat":40,"lon":-105})", "application/json", adm);
+		check(r.status == 201 && r.json["tx_allowed"].bool_or(false), "the admin login also allows transmitting");
+		r = http(srv.web, "GET", "/api/stations");
+		bool rounded = false, exact_hidden = true;
+		for (auto &st : r.json["stations"].arr) if (st["call"].string_or("") == "K0RX") {
+			rounded = st["lat"].number_or(0) == 39.4 && st["lon"].number_or(0) == -104.8;
+		}
+		for (auto &st : r.json["stations"].arr) exact_hidden = exact_hidden && st["lat"].number_or(0) * 10 == std::round(st["lat"].number_or(0) * 10);
+		check(rounded && exact_hidden, "anonymous list: positions rounded to 0.1 degree");
+		r = http(srv.web, "GET", "/api/stations", "", "application/json", adm);
+		bool exact = false;
+		for (auto &st : r.json["stations"].arr) if (st["call"].string_or("") == "K0RX") exact = st["lat"].number_or(0) == 39.3912;
+		check(exact, "admin list: exact positions");
+		r = http(srv.web, "GET", "/api/state");
+		check(r.json["positions"].string_or("").compare(0, 6, "public") == 0 && r.json["auth"]["tx_password"].bool_or(false), "state says positions are public and TX needs a password");
+		// input limits (a huge azimuth used to hang the mixer)
+		r = http(srv.web, "POST", "/api/stations", R"({"call":"K0AZ","lat":41,"lon":-95,"antenna":{"type":"yagi","azimuth_deg":1e300}})");
+		check(r.status == 400, "yagi azimuth 1e300 -> 400");
+		r = http(srv.web, "POST", "/api/stations", R"({"call":"K0AZ","lat":41,"lon":-95,"antenna":{"type":"yagi","gain_dbi":1e6}})");
+		check(r.status == 400, "gain 1e6 dBi -> 400");
+		r = http(srv.web, "POST", "/api/stations", R"({"call":"K0AZ","lat":NaN,"lon":-95})");
+		check(r.status == 400, "NaN is not JSON -> 400");
+		r = http(srv.web, "POST", "/api/stations", R"({"call":"K0AZ","lat":1e400,"lon":-95})");
+		check(r.status == 400, "1e400 (overflows to infinity) -> 400");
+		const long t0 = long(http(srv.web, "GET", "/api/state").json["stats"]["tick"].number_or(0));
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		check(long(http(srv.web, "GET", "/api/state").json["stats"]["tick"].number_or(0)) > t0, "the mixer is still running");
+		// per address: K0RX, K0TX, K0ADM(admin, exempt from counting? it counts as registered) -> fill to 4
+		int got = 0;
+		for (int n = 0; n < 6; n++) {
+			r = http(srv.web, "POST", "/api/stations", "{\"call\":\"K0L" + std::to_string(n) + "\",\"lat\":1,\"lon\":2}");
+			if (r.status == 429) break;
+			got++;
+		}
+		check(r.status == 429, "per-address limit: refused after %d more (4 per address)", got);
+		// throttling
+		int last = 0;
+		for (int i = 0; i < 11; i++) last = http(srv.web, "POST", "/api/settings", R"({"kp":3})", "application/json", basic("admin", "guess" + std::to_string(i))).status;
+		check(last == 429, "10 wrong passwords -> held off (429)");
+		srv.stop();
+	}
+	{
+		Server srv;   // open server: changes only through an address, localhost or --allowed-host
+		if (!srv.start({"--allowed-host", "atmos.example"}, cache)) { check(false, "server starts"); return 1; }
+		auto with_host = [&](const std::string &h) {
+			const std::string req = "POST /api/settings HTTP/1.1\r\nHost: " + h + "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+			const std::string got = raw(srv.web, req);
+			return got.size() > 12 ? std::atoi(got.c_str() + 9) : 0;
+		};
+		check(with_host("evil.example") == 421, "open server: a change for an unknown Host -> 421 (DNS rebinding)");
+		check(with_host("127.0.0.1:1") == 200 && with_host("localhost") == 200 && with_host("atmos.example") == 200, "an address, localhost or --allowed-host -> 200");
 		srv.stop();
 	}
 	std::remove(state_file.c_str());

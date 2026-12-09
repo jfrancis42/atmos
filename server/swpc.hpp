@@ -23,6 +23,7 @@
 #include <functional>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "atmos/json.hpp"
 #ifndef ATMOS_NO_CURL
 #include <curl/curl.h>
@@ -66,6 +67,11 @@ inline bool http_get(const std::string &url, std::string &body, std::string &err
 	curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout_s);
 	curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
 	curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+	curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+#if LIBCURL_VERSION_NUM >= 0x075500   // 7.85: protocols by name; a redirect may only go to https
+	curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https,http");
+	curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#endif
 	curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
 	// Certificate bundle: a libcurl built for one distribution looks for it at that distribution's path
 	// (Debian/Ubuntu: /etc/ssl/certs/ca-certificates.crt), which other distributions lack -- the AppImage
@@ -94,12 +100,17 @@ inline bool read_file(const std::string &path, std::string &out)
 }
 inline bool write_file_atomic(const std::string &path, const std::string &data)
 {
-	const std::string tmp = path + ".tmp";
-	FILE *f = std::fopen(tmp.c_str(), "wb");
-	if (!f) return false;
+	// a fresh temporary file (mkstemp: O_EXCL, never follows a planted symlink), then rename over the target
+	std::string tmp = path + ".XXXXXX";
+	const int fd = ::mkstemp(&tmp[0]);
+	if (fd < 0) return false;
+	::fchmod(fd, 0644);
+	FILE *f = ::fdopen(fd, "wb");
+	if (!f) { ::close(fd); std::remove(tmp.c_str()); return false; }
 	const bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
 	if (std::fclose(f) != 0 || !ok) { std::remove(tmp.c_str()); return false; }
-	return std::rename(tmp.c_str(), path.c_str()) == 0;
+	if (std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
+	return true;
 }
 inline double file_age_s(const std::string &path)
 {

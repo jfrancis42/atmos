@@ -586,7 +586,8 @@ function renderAuth() {
 	const p = $("authpill");
 	if (!S) return;
 	const au = S.auth || {}, have = !!authHeader(), plain = location.protocol === "http:";
-	const what = au.login ? (au.reads_need_login ? "login required" : "changes need a login") : "changes need a token";
+	const what = (au.login ? (au.reads_need_login ? "login required" : "changes need a login") : "changes need a token") +
+		(au.tx_password ? " · transmitting needs the TX password" : "");
 	if (S.auth_required) {
 		p.className = "pill " + (plain ? "warn" : "good");
 		p.innerHTML = "🔒 " + what + (have ? " · signed in" : "") + (plain ? " · plain HTTP" : "");
@@ -681,8 +682,8 @@ function render() {
 	const st = S.stats;
 	$("foot").innerHTML = `<span><b>DSP load</b> ${fmt(st.load * 100, 1)} %</span><span><b>late ticks</b> ${st.late_ticks}</span>` +
 		`<span><b>stations</b> ${st.stations} / ${st.max_stations}</span><span><b>up</b> ${ago(st.uptime_s)}</span>` +
-		`<span title="${esc(S.state_file ? S.state_file.path : "start the server with --state FILE to keep changes")}"><b>changes</b> ` +
-		(S.state_file ? (S.state_file.error ? `<span style="color:var(--red)">NOT saved: ${esc(S.state_file.error)}</span>` : "saved") : "not saved (no --state)") + "</span>" +
+		`<span title="${esc(S.state_file ? (S.state_file.path || "saved on the server") : "start the server with --state FILE to keep changes")}"><b>changes</b> ` +
+		(S.state_file ? (S.state_file.ok === false ? `<span style="color:var(--red)">NOT saved${S.state_file.error ? ": " + esc(S.state_file.error) : ""}</span>` : "saved") : "not saved (no --state)") + "</span>" +
 		`<span>${esc(S.server)}</span><span>API: <a href="/api/state">/api/state</a> · docs/api.md</span>`;
 }
 
@@ -697,12 +698,15 @@ function renderStations() {
 	const rows = list.map((s) => {
 		const a = s.antenna, ant = a.type + (a.type !== "isotropic" ? ` ${fmt(a.height_m, 0)} m` : "") + (a.gain_dbi !== undefined ? ` · ${fmt(a.gain_dbi, 0)} dBi` : "");
 		const off = s.connected === false;
-		const state = off ? '<span class="badge b-off">OFF</span>' : s.keyed ? '<span class="badge b-tx">TX</span>' : '<span class="badge b-rx">RX</span>';
+		const state = (off ? '<span class="badge b-off">OFF</span>' : s.keyed ? '<span class="badge b-tx">TX</span>' : '<span class="badge b-rx">RX</span>') +
+			(s.tx_allowed === false ? ' <span class="badge b-off" title="Registered without the transmit password: it can listen but not transmit">RX ONLY</span>' : "");
 		const last = off ? "reconnecting (kept 30 s)" : s.keyed ? "transmitting" : s.last_tx_s === null ? "no TX yet" : "last TX " + ago(s.last_tx_s) + " ago";
 		return `<tr class="${s.keyed ? "keyed" : ""}${off ? " off" : ""}">
 			<td><span class="call">${esc(s.call)}</span></td>
 			<td>${state} <span class="sub2">${last}</span></td>
-			<td><span style="font-family:var(--mono)">${grid6(s.lat, s.lon)}</span> <span class="sub2">${fmt(s.lat, 2)}, ${fmt(s.lon, 2)}</span></td>
+			<td>${S.positions === "exact"
+				? `<span style="font-family:var(--mono)">${grid6(s.lat, s.lon)}</span> <span class="sub2">${fmt(s.lat, 2)}, ${fmt(s.lon, 2)}</span>`
+				: `<span style="font-family:var(--mono)">${grid6(s.lat, s.lon).slice(0, 4)}</span> <span class="sub2" title="Positions are rounded to 0.1° (about 10 km) for anyone not signed in as the administrator">≈ ${fmt(s.lat, 1)}, ${fmt(s.lon, 1)}</span>`}</td>
 			<td>${esc(s.noise)}</td><td>${esc(ant)}</td>
 			<td class="num">${fmt(s.tx_w, 0)} W</td>
 			<td class="num">${fmt(s.noise_dbm_3k, 1)}</td>

@@ -43,7 +43,8 @@ struct Request {
 	std::string method, target, path, query, version;   // path without the query string
 	std::vector<std::pair<std::string, std::string>> headers;   // names lower-cased, values trimmed
 	std::string body;
-	std::string peer;
+	std::string peer;     // the client: the TCP peer, or the last X-Forwarded-For hop when the peer is a trusted proxy
+	std::string via;      // the trusted proxy it came through, else empty
 	const std::string &header(const std::string &lower_name) const
 	{
 		static const std::string empty;
@@ -69,6 +70,8 @@ struct Options {
 	size_t max_head = 16384;          // request line + headers
 	size_t max_body = 65536;
 	size_t max_conns = 64;
+	size_t max_conns_per_peer = 8;    // one address cannot take every slot (trusted proxies are exempt)
+	std::vector<std::string> trusted_proxies;   // their X-Forwarded-For is believed; no per-peer limit
 	double request_timeout_s = 10;    // from the first byte of a request to its last
 	double idle_timeout_s = 30;       // keep-alive connection with nothing pending
 	double write_timeout_s = 10;      // a response that cannot be delivered in this long is abandoned
@@ -87,6 +90,15 @@ inline const char *reason(int s)
 		case 501: return "Not Implemented"; case 503: return "Service Unavailable"; case 505: return "HTTP Version Not Supported";
 		default: return "Status";
 	}
+}
+
+// "::ffff:10.1.2.3" (an IPv4 peer on a dual-stack socket) and "10.1.2.3" are the same address
+inline std::string norm_addr(const std::string &a) { return a.compare(0, 7, "::ffff:") == 0 && a.find('.') != std::string::npos ? a.substr(7) : a; }
+inline bool trusted(const Options &o, const std::string &peer)
+{
+	const std::string p = norm_addr(peer);
+	for (auto &t : o.trusted_proxies) if (norm_addr(t) == p) return true;
+	return false;
 }
 
 inline std::string lower(std::string s) { for (char &c : s) c = char(std::tolower(static_cast<unsigned char>(c))); return s; }
@@ -262,7 +274,8 @@ inline void serve(int lfd, const Handler &handler, const Options &o, const std::
 				const std::string r = detail::serialize(detail::error_response(408, "request took too long"), false, true);
 				(void)!::send(c.fd, r.data(), r.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
 				drop = true;
-			} else if (c.t_req < 0 && now - c.t_active > o.idle_timeout_s) drop = true;
+			} else if (c.t_req < 0 && now - c.t_active > (conns.size() * 4 > o.max_conns * 3 ? std::min(5.0, o.idle_timeout_s) : o.idle_timeout_s))
+				drop = true;   // idle keep-alive connections go sooner when the server is three quarters full
 			if (drop) conns.erase(conns.begin() + long(i)); else i++;
 		}
 		pfd.assign(1, pollfd{lfd, POLLIN, 0});
@@ -275,8 +288,14 @@ inline void serve(int lfd, const Handler &handler, const Options &o, const std::
 				sockaddr_storage ss{}; socklen_t sl = sizeof ss;
 				const int fd = ::accept(lfd, reinterpret_cast<sockaddr *>(&ss), &sl);
 				if (fd < 0) break;
-				if (conns.size() >= o.max_conns) {
-					const std::string r = detail::serialize(detail::error_response(503, "too many connections"), false, true);
+				char host[INET6_ADDRSTRLEN] = "?";
+				if (ss.ss_family == AF_INET) inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in *>(&ss)->sin_addr, host, sizeof host);
+				else if (ss.ss_family == AF_INET6) inet_ntop(AF_INET6, &reinterpret_cast<sockaddr_in6 *>(&ss)->sin6_addr, host, sizeof host);
+				size_t mine = 0;
+				if (!trusted(o, host)) for (auto &c : conns) if (c->peer == host) mine++;
+				if (conns.size() >= o.max_conns || mine >= o.max_conns_per_peer) {
+					const std::string r = detail::serialize(detail::error_response(503, conns.size() >= o.max_conns ? "too many connections"
+					                                                                                               : "too many connections from your address"), false, true);
 					(void)!::send(fd, r.data(), r.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
 					::close(fd);
 					continue;
@@ -285,9 +304,6 @@ inline void serve(int lfd, const Handler &handler, const Options &o, const std::
 				int one = 1; ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 				std::unique_ptr<Conn> c(new Conn);
 				c->fd = fd;
-				char host[INET6_ADDRSTRLEN] = "?";
-				if (ss.ss_family == AF_INET) inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in *>(&ss)->sin_addr, host, sizeof host);
-				else if (ss.ss_family == AF_INET6) inet_ntop(AF_INET6, &reinterpret_cast<sockaddr_in6 *>(&ss)->sin6_addr, host, sizeof host);
 				c->peer = host;
 				c->t_active = now;
 				conns.push_back(std::move(c));
@@ -337,8 +353,15 @@ inline void serve(int lfd, const Handler &handler, const Options &o, const std::
 				bool close = false;
 				if (st < 0) { resp = detail::error_response(es, em); close = true; c.linger = true; c.in.clear(); }
 				else {
+					if (trusted(o, rq.peer)) {   // behind a proxy we trust: the client is the last X-Forwarded-For hop
+						std::string xff = rq.header("x-forwarded-for");
+						const size_t comma = xff.rfind(',');
+						if (comma != std::string::npos) xff = xff.substr(comma + 1);
+						xff = trim(xff);
+						if (!xff.empty() && xff.size() < 64) { rq.via = rq.peer; rq.peer = xff; }
+					}
 					try { resp = handler(rq); }
-					catch (const std::exception &e) { resp = detail::error_response(500, std::string("internal error: ") + e.what()); }
+					catch (const std::exception &e) { log(std::string("web: internal error: ") + e.what()); resp = detail::error_response(500, "internal error"); }
 					catch (...) { resp = detail::error_response(500, "internal error"); }
 					const std::string conn = lower(rq.header("connection"));
 					// the whole request was consumed, so even an error answer keeps the connection usable
