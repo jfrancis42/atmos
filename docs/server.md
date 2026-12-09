@@ -83,6 +83,8 @@ can register (see `docs/api.md`, "Authentication"; put TLS in front before expos
 | `--sfi --kp --ssn` | 120, 2, from SFI | manual space weather; with swpc, an explicit value overrides the fetch |
 | `--foF2 --foE --hmF2 --foEs --muf3000` | model | global ionosphere overrides (as in `proptable`) |
 | `--no-es`, `--es-seed N` | Es on | random sporadic-E patches off / their seed |
+| `--iono-model M` | `ccir` | ionosphere climatology: `ccir` (CCIR Report 340 maps), `ursi` (URSI-88 foF2), `parametric` (the 0.x hand fit). docs/propagation.md |
+| `--no-iono-live` | live on | with the SWPC source: do not fetch prop.kc2g.com (the effective sunspot number and the live ionosonde corrections). Fetched every 15 min with SWPC, cached in `--cache` |
 | `--cache DIR` | `$XDG_CACHE_HOME/atmos` or `~/.cache/atmos` | SWPC cache |
 | `--bind ADDR` | 0.0.0.0 | listen address — **all interfaces** by default; `127.0.0.1` for this host only |
 | `--port N` | 8080 | the one TCP port (page, REST API, audio WebSockets); 0 = any free port (printed on stdout as `listening ADDR PORT`) |

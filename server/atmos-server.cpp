@@ -53,6 +53,7 @@
 #include "hfsim/version.hpp"
 #include "http.hpp"
 #include "swpc.hpp"
+#include "kc2g.hpp"
 
 using atmos::Json;
 using namespace hfsim;
@@ -110,6 +111,7 @@ struct Config {
 	bool wx_swpc = false;              // fetch SFI / Kp / SSN from NOAA SWPC (with cache + fallback)
 	Drivers drv;                       // manual values (and the fallback for anything SWPC cannot supply)
 	bool sfi_set = false, kp_set = false, ssn_set = false;
+	bool iono_live = true;             // with --now/SWPC: KC2G effective sunspot number + ionosonde corrections
 	std::string cache_dir;
 	int max_stations = 16;
 	int block = 192;                   // samples per tick (20 ms at 9600 Hz)
@@ -144,7 +146,16 @@ struct Settings {
 	double foF2 = 0, foE = 0, hmF2 = 0, foEs = 0, muf3000 = 0;   // ionosphere overrides, <= 0 => model
 	bool es_random = true;
 	uint64_t es_seed = 1;
+	IonoModel iono_model = IonoModel::Ccir;     // ionosphere climatology (docs/propagation.md)
+	bool iono_live = true;                      // with the SWPC source: KC2G eSSN and ionosonde corrections
 };
+
+static const char *iono_model_name(IonoModel m) { return m == IonoModel::Ursi ? "ursi" : m == IonoModel::Parametric ? "parametric" : "ccir"; }
+static bool parse_iono_model(const std::string &v, IonoModel &m)
+{
+	if (v == "ccir") m = IonoModel::Ccir; else if (v == "ursi") m = IonoModel::Ursi; else if (v == "parametric") m = IonoModel::Parametric; else return false;
+	return true;
+}
 
 // Ranges accepted for the values the CLI and the web API both set (0 = "model" for the overrides).
 struct Limit { const char *name; double lo, hi; const char *unit; };
@@ -344,7 +355,7 @@ struct Shared {
 	std::mutex drv_mu;                  // guards everything down to wx_cv
 	Drivers drv;
 	Json wx_json;                       // where each driver value came from (STATUS "wx")
-	std::string wx_kind[3];             // sfi, kp, ssn: "swpc" | "cache" | "manual" | "default" | "derived"
+	std::string wx_kind[3];             // sfi, kp, ssn: "swpc" | "cache" | "kc2g" | "kc2g-cache" (r12 only) | "manual" | "default" | "derived"
 	std::atomic<int> drv_version{0};
 	Settings set;
 	bool have_sw = false;               // `sw` holds a load (fresh or cached)
@@ -352,6 +363,7 @@ struct Shared {
 	double sw_wall = 0;                 // wall-clock UTC of that load
 	bool sw_fetching = false;
 	std::vector<std::string> sw_notes;  // what the last load logged (fetch failures, cache use)
+	atmos::kc2g::Live live;             // last KC2G load: effective sunspot number + ionosonde measurements
 	bool refresh_req = false, refresh_force = false;
 	std::condition_variable wx_cv;
 
@@ -1235,15 +1247,25 @@ static void apply_settings_locked(Shared &sh)
 	const std::string s1 = pick(0, "sfi", s.sfi_set, s.sfi, sw ? &sw->sfi : nullptr, d.sfi);
 	const std::string s2 = pick(1, "kp", s.kp_set, s.kp, sw ? &sw->kp : nullptr, d.kp);
 	std::string s3;
+	const bool live = s.wx_swpc && s.iono_live && s.iono_model != IonoModel::Parametric;
 	if (s.ssn_set) { d.ssn = s.ssn; s3 = sh.wx_kind[2] = "manual"; }
-	else if (sw && sw->ssn.v >= 0) {
+	else if (live && sh.live.essn >= 0) {
+		// the effective sunspot number fitted to today's ionosondes: closer to the ionosphere right now than
+		// the month's sunspot count (the maps want an R12, and this is the value that makes them fit today)
+		d.ssn = sh.live.essn;
+		s3 = "KC2G eSSN (" + sh.live.source + ", " + utc_string(sh.live.essn_t) + ")";
+		sh.wx_kind[2] = sh.live.source == "kc2g" ? "kc2g" : "kc2g-cache";
+	} else if (sw && sw->ssn.v >= 0) {
 		d.ssn = sw->ssn.v;
 		s3 = sw->ssn.source == "swpc" ? "swpc" : "swpc cache";
 		sh.wx_kind[2] = sw->ssn.source == "swpc" ? "swpc" : "cache";
 		s3 += ", " + sw->ssn.time_tag;
 	} else { d.ssn = -1; s3 = "derived from SFI (ITU-R P.371)"; sh.wx_kind[2] = "derived"; }
 	w.set("ssn_source", s3);
-	logf("space weather: SFI %.0f [%s], Kp %.2f [%s], R12 %.0f [%s]", d.sfi, s1.c_str(), d.kp, s2.c_str(), d.r12(), s3.c_str());
+	d.model = s.iono_model;
+	if (live && sh.live.obs && !sh.live.obs->empty()) d.obs = sh.live.obs;
+	logf("space weather: SFI %.0f [%s], Kp %.2f [%s], R12 %.0f [%s]; ionosphere %s%s", d.sfi, s1.c_str(), d.kp, s2.c_str(), d.r12(), s3.c_str(),
+	     iono_model_name(d.model), d.obs ? (", " + std::to_string(d.obs->size()) + " ionosondes correcting it").c_str() : "");
 	sh.drv = d;
 	sh.wx_json = w;
 	sh.drv_version++;
@@ -1255,7 +1277,12 @@ static void load_swpc(const Config &cfg, Shared &sh, bool network, bool force)
 	std::vector<std::string> notes;
 	auto log = [&notes](const std::string &m) { logf("%s", m.c_str()); notes.push_back(m); };
 	const auto sw = atmos::swpc::load(cfg.cache_dir, network, log, force);
+	bool want_live;
+	{ std::lock_guard<std::mutex> lk(sh.drv_mu); want_live = sh.set.wx_swpc && sh.set.iono_live; }
+	atmos::kc2g::Live live;
+	if (want_live) live = atmos::kc2g::load(cfg.cache_dir, network, log, wall_utc(), force);
 	std::lock_guard<std::mutex> lk(sh.drv_mu);
+	if (want_live) sh.live = live;
 	sh.sw = sw;
 	sh.have_sw = sw.sfi.v >= 0 || sw.kp.v >= 0 || sw.ssn.v >= 0;
 	sh.sw_wall = wall_utc();
@@ -1314,7 +1341,8 @@ static Json propagation_json(const Settings &s)
 	return Json::object().set("wx_source", s.wx_swpc ? "swpc" : "manual")
 	    .set("sfi", s.sfi_set ? Json(s.sfi) : Json()).set("kp", s.kp_set ? Json(s.kp) : Json()).set("ssn", s.ssn_set && s.ssn >= 0 ? Json(s.ssn) : Json())
 	    .set("foF2", o(s.foF2)).set("foE", o(s.foE)).set("hmF2", o(s.hmF2)).set("foEs", o(s.foEs)).set("muf3000", o(s.muf3000))
-	    .set("sporadic_e", s.es_random).set("es_seed", double(s.es_seed));
+	    .set("sporadic_e", s.es_random).set("es_seed", double(s.es_seed))
+	    .set("iono_model", iono_model_name(s.iono_model)).set("iono_live", s.iono_live);
 }
 
 // Read --state FILE and apply its groups over the command line's values (each group whole, after the same
@@ -1365,6 +1393,8 @@ static void restore_state(Config &cfg, StateFile &sf)
 		num("muf3000", kLimMuf, c.drv.muf3000_mhz, nullptr, 0, true);
 		if (p["sporadic_e"].type == Json::Bool) c.drv.es_random = p["sporadic_e"].b;
 		if (p["es_seed"].is_num() && p["es_seed"].num >= 0) c.drv.es_seed = uint64_t(p["es_seed"].num);
+		if (p["iono_model"].type == Json::String && !parse_iono_model(p["iono_model"].str, c.drv.model)) { ok = false; e = "iono_model must be ccir, ursi or parametric"; }
+		if (p["iono_live"].type == Json::Bool) c.iono_live = p["iono_live"].b;
 		if (ok) { cfg = c; any = true; logf("state: propagation settings from %s (they replace the command line's): %s", path, p.dump().c_str()); }
 		else logf("state: %s: \"propagation\" is invalid (%s): ignored", path, e.c_str());
 	}
@@ -1496,6 +1526,22 @@ struct Web {
 		auto iv = [](double v, double ov) { return Json::object().set("value", v).set("override", ov > 0 ? Json(ov) : Json()); };
 		io.set("foF2", iv(ip.foF2, set.foF2)).set("foE", iv(ip.foE, set.foE)).set("hmF2", iv(ip.hmF2, set.hmF2))
 		  .set("foEs", iv(ip.foEs, set.foEs)).set("muf3000", iv(ip.foF2 * ip.m3000, set.muf3000)).set("m3000", ip.m3000);
+		{
+			Json lv = Json::object();
+			std::lock_guard<std::mutex> lk(sh.drv_mu);
+			lv.set("model", iono_model_name(drv.model)).set("live_enabled", set.wx_swpc && set.iono_live)
+			  .set("essn", sh.live.essn >= 0 ? Json(sh.live.essn) : Json()).set("essn_utc", sh.live.essn >= 0 ? Json(utc_string(sh.live.essn_t)) : Json())
+			  .set("source", sh.live.source.empty() ? "none" : sh.live.source)
+			  .set("ionosondes_used", drv.obs ? double(drv.obs->size()) : 0.0).set("ionosondes_listed", double(sh.live.stations_total));
+			if (drv.obs) {
+				const ParametricIono pc(drv);
+				const auto c = pc.correction(rlat, rlon, snap.sim_t);
+				lv.set("correction_here", Json::object().set("foF2_factor", c.f).set("weight", c.weight)
+				                              .set("nearest", c.nearest ? Json(c.nearest->code + " " + c.nearest->name) : Json())
+				                              .set("nearest_km", c.nearest ? Json(c.nearest_km) : Json()));
+			}
+			io.set("model", lv);
+		}
 		j.set("iono", io);
 		j.set("sporadic_e", Json::object().set("random", set.es_random).set("seed", double(set.es_seed)).set("fixed_foEs", opt(set.foEs)));
 
@@ -2140,6 +2186,10 @@ static void usage()
 	    "                        value given here overrides the fetched one\n"
 	    "  --foF2 MHz --foE MHz --hmF2 km --foEs MHz --muf3000 MHz   global ionosphere overrides (see proptable)\n"
 	    "  --no-es | --es-seed N random sporadic-E patches off / their seed\n"
+	    "  --iono-model M        ionosphere climatology: ccir (default; CCIR Report 340 maps), ursi (URSI-88 foF2),\n"
+	    "                        parametric (atmos's old hand fit)\n"
+	    "  --no-iono-live        with --now: do not fetch prop.kc2g.com (effective sunspot number and live ionosonde\n"
+	    "                        measurements that correct the maps near each ionosonde)\n"
 	    "  --cache DIR           SWPC cache directory (default $XDG_CACHE_HOME/atmos or ~/.cache/atmos)\n"
 	    "\n"
 	    "  ONE port carries everything: the web page, the REST API (docs/api.md) and the stations' audio\n"
@@ -2210,6 +2260,8 @@ int main(int argc, char **argv)
 		else if (a == "--foEs") cfg.drv.foEs_mhz = std::atof(need(i));
 		else if (a == "--muf3000") cfg.drv.muf3000_mhz = std::atof(need(i));
 		else if (a == "--no-es") cfg.drv.es_random = false;
+		else if (a == "--iono-model") { if (!parse_iono_model(need(i), cfg.drv.model)) { std::fprintf(stderr, "atmos-server: --iono-model takes ccir, ursi or parametric\n"); return 2; } }
+		else if (a == "--no-iono-live") cfg.iono_live = false;
 		else if (a == "--es-seed") cfg.drv.es_seed = std::strtoull(need(i), nullptr, 10);
 		else if (a == "--cache") cfg.cache_dir = need(i);
 		else if (a == "--bind") cfg.bind = need(i);
@@ -2307,6 +2359,7 @@ int main(int argc, char **argv)
 		s.sfi_set = cfg.sfi_set; s.kp_set = cfg.kp_set; s.ssn_set = cfg.ssn_set;
 		s.foF2 = cfg.drv.foF2_mhz; s.foE = cfg.drv.foE_mhz; s.hmF2 = cfg.drv.hmF2_km; s.foEs = cfg.drv.foEs_mhz; s.muf3000 = cfg.drv.muf3000_mhz;
 		s.es_random = cfg.drv.es_random; s.es_seed = cfg.drv.es_seed;
+		s.iono_model = cfg.drv.model; s.iono_live = cfg.iono_live;
 	}
 	// SWPC: fetch at startup in swpc mode; otherwise read the cache only, so the web page can show the last
 	// fetched values next to the manual ones

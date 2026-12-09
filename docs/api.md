@@ -81,7 +81,11 @@ when a login is set; open otherwise. Example (abridged, captured from a test ser
  "iono": {"ref": {"lat": 39.42, "lon": -99.785, "what": "midpoint of 2 stations"},
           "foF2": {"value": 8.29, "override": null}, "foE": {"value": 3.03, "override": null},
           "hmF2": {"value": 320.7, "override": null}, "foEs": {"value": 0, "override": null},
-          "muf3000": {"value": 24.86, "override": null}, "m3000": 3},
+          "muf3000": {"value": 24.86, "override": null}, "m3000": 3.0,
+          "model": {"model": "ccir", "live_enabled": true, "essn": 44.4, "essn_utc": "2026-12-09T17:10:02Z",
+                    "source": "kc2g", "ionosondes_used": 27, "ionosondes_listed": 101,
+                    "correction_here": {"foF2_factor": 1.002, "weight": 0.007,
+                                        "nearest": "MHJ45 Millstone Hill, MA, USA", "nearest_km": 1977.8}}},
  "sporadic_e": {"random": true, "seed": 1, "fixed_foEs": null},
  "stations": [{"id": 1, "call": "W0AAA", "lat": 39.74, "lon": -104.99, "noise": "residential",
                "antenna": {"type": "dipole", "height_m": 10}, "tx_w": 100, "keying": "vox", "keyed": false,
@@ -91,7 +95,8 @@ when a login is set; open otherwise. Example (abridged, captured from a test ser
  "stats": {"stations": 2, "max_stations": 16, "load": 0.005, "late_ticks": 0, "uptime_s": 2.1, "tick": 107}}
 ```
 
-- `wx.*.source`: `swpc` (fetched), `cache` (the SWPC cache; `text` gives its age), `manual`, `default`, or
+- `wx.*.source`: `swpc` (fetched), `cache` (the SWPC cache; `text` gives its age), `kc2g` / `kc2g-cache`
+  (`r12` only: KC2G's effective sunspot number, fetched or cached), `manual`, `default`, or
   for R12 `derived`. `wx.swpc` is the last SWPC load whether or not it is in use; `notes` lists what that
   load logged (fetch failures, cache fallbacks).
 - `iono` is the model at one reference point (the midpoint of the stations; 40N 95W with none). Each
@@ -102,6 +107,11 @@ when a login is set; open otherwise. Example (abridged, captured from a test ser
   (`from` transmits, `to` listens).
 - `last_restart` is the most recent frequency change or band restart (`null` if none since start);
   `state_file` is `null` without `--state`.
+  `iono.model` says which climatology runs (`ccir`, `ursi` or `parametric`, `--iono-model`) and, with
+  the SWPC source and `--now`, what prop.kc2g.com supplied: the effective sunspot number (used as R12 unless
+  `ssn` is set by hand; `wx.r12.source` is then `kc2g`), how many ionosondes are recent enough to correct the
+  maps, and the correction at the reference point (`foF2_factor`, its weight against the map, and the
+  nearest ionosonde). `correction_here` is absent when no ionosonde is in use.
 
 ### `POST /api/settings`
 
@@ -272,7 +282,8 @@ With `--state FILE`, what the API changes is saved (atomic write) in three group
 startup **over** the command line, with a log line naming every restored group:
 
 - `frequency` — `{"centre_khz": 7185}`
-- `propagation` — the space-weather source, SFI/Kp/SSN, the ionosphere overrides, sporadic E and its seed
+- `propagation` — the space-weather source, SFI/Kp/SSN, the ionosphere overrides, sporadic E and its seed,
+  and `iono_model` / `iono_live` (set only from the command line or by editing the file; not by the API)
 - `clock` — `{"live": true}` or `{"sim_t", "wall_t", "compress"}` (the simulated clock keeps running while
   the server is down, as if it had never stopped)
 

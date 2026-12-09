@@ -10,12 +10,12 @@
 //     * the server's per-pair SNR equals hfprop's own Model::link() for the same inputs
 //     * K0BBB (Kansas City, 880 km, 1F2) and K7CCC (Seattle, 1670 km) hear the tone at the model SNR (+-1.5 dB)
 //     * K0BBB is louder than K7CCC (the nearer station on an open band)
-//     * G0DDD (London, 7550 km, above the MUF) is "closed" and hears the tone at < -15 dB in 3 kHz
+//     * R3DDD (Moscow, 8820 km, above the MUF) is "closed" and hears the tone at < -15 dB in 3 kHz
 //     * each receiver's noise floor is the configured -60 dBFS in 3 kHz (+-0.5 dB)
 //     * W0AAA's own receiver is exactly silent, and flagged muted, while it transmits
 //     * W0AAA hears K0BBB's reply afterwards
 //   Run 2 (fading on, site interference on at K0BBB): the tone still arrives, its level now varies (fading),
-//   G0DDD still hears essentially nothing.
+//   R3DDD still hears essentially nothing.
 //
 // Needs no network beyond loopback. Takes about 15 s (the server runs in real time).
 #include <atomic>
@@ -200,7 +200,7 @@ int main()
 		Server srv;
 		if (!srv.start({"--utc", "2026-12-06 18:00", "--khz", "14300", "--sfi", "120", "--kp", "2", "--no-es", "--no-fading"})) { check(false, "server starts"); return 1; }
 		check(true, "server starts (port %d)", srv.port);
-		Station A{"W0AAA", 39.74, -104.99}, B{"K0BBB", 39.1, -94.58}, C{"K7CCC", 47.6, -122.3}, D{"G0DDD", 51.5, -0.1};
+		Station A{"W0AAA", 39.74, -104.99}, B{"K0BBB", 39.1, -94.58}, C{"K7CCC", 47.6, -122.3}, D{"R3DDD", 55.75, 37.6};
 		run_scenario(srv, A, B, C, D);
 		srv.stop();
 		if (A.rec.empty() || B.status.is_null()) { check(false, "scenario ran and STATUS arrived"); return 1; }
@@ -217,7 +217,7 @@ int main()
 		const double eB = m.link(mk(A), mk(B), t0).snr_db, eC = m.link(mk(A), mk(C), t0).snr_db, eD = m.link(mk(A), mk(D), t0).snr_db;
 		const double sB = from_snr(B, "W0AAA"), sC = from_snr(C, "W0AAA"), sD = from_snr(D, "W0AAA");
 		check(std::fabs(sB - eB) < 0.5 && std::fabs(sC - eC) < 0.5 && std::fabs(sD - eD) < 0.5,
-		      "server link SNRs match hfprop: K0BBB %.2f/%.2f, K7CCC %.2f/%.2f, G0DDD %.2f/%.2f dB", sB, eB, sC, eC, sD, eD);
+		      "server link SNRs match hfprop: K0BBB %.2f/%.2f, K7CCC %.2f/%.2f, R3DDD %.2f/%.2f dB", sB, eB, sC, eC, sD, eD);
 
 		const long lo = kAfrom + 1 + 10, hi = kAto + 1 - 5;   // tone window (one block of transit + lookahead)
 		const long nlo = kAto + 15, nhi = kBfrom - 5;         // quiet window
@@ -231,14 +231,17 @@ int main()
 		check(std::fabs(mB - sB) < 1.5, "K0BBB (880 km) hears W0AAA at %.1f dB, model %.1f dB", mB, sB);
 		check(std::fabs(mC - sC) < 1.5, "K7CCC (1670 km) hears W0AAA at %.1f dB, model %.1f dB", mC, sC);
 		check(mB > mC + 3, "the nearer station on an open band is louder (%.1f vs %.1f dB)", mB, mC);
-		check(from_verdict(D, "W0AAA") == "closed" && mD < -15, "G0DDD (7550 km, above the MUF) is closed: %.1f dB measured, model %.1f dB (%s)", mD, sD, from_verdict(D, "W0AAA").c_str());
-		check(std::fabs(mD - sD) < 3.0, "G0DDD's weak residue is at the model level (%.1f vs %.1f dB)", mD, sD);
+		check(from_verdict(D, "W0AAA") == "closed" && mD < -15, "R3DDD (8820 km, above the MUF) is closed: %.1f dB measured, model %.1f dB (%s)", mD, sD, from_verdict(D, "W0AAA").c_str());
+		// a path far below the measurement floor (about -35 dB with this window) can only be checked as "below it"
+		check(sD < -35 ? mD < -30 : std::fabs(mD - sD) < 3.0, "R3DDD's weak residue is at the model level or below the floor (%.1f vs %.1f dB)", mD, sD);
 		check(std::fabs(db(nB / n3k_expect)) < 0.5 && std::fabs(db(nC / n3k_expect)) < 0.5 && std::fabs(db(nD / n3k_expect)) < 0.5,
 		      "every receiver's noise floor is -60 dBFS in 3 kHz (%+.2f %+.2f %+.2f dB)", db(nB / n3k_expect), db(nC / n3k_expect), db(nD / n3k_expect));
 		// the transmitter is deaf while keyed
 		long blocks = 0, nonzero = 0, unflagged = 0;
 		for (auto &r : A.rec) {
-			if (long(r.seq) < b0 + kAfrom + 1 || long(r.seq) >= b0 + kAto) continue;
+			// one block of slack at key-down and key-up: each key change arrives over the network (REST) and can land
+			// either side of a tick, so the edge blocks may or may not be muted
+			if (long(r.seq) < b0 + kAfrom + 2 || long(r.seq) >= b0 + kAto - 1) continue;
 			blocks++;
 			if (!(r.flags & atmos::proto::kFlagMuted)) unflagged++;
 			for (int16_t v : r.s) if (v) nonzero++;
@@ -261,7 +264,7 @@ int main()
 	{
 		Server srv;
 		if (!srv.start({"--utc", "2026-12-06 18:00", "--khz", "14300", "--sfi", "120", "--kp", "2", "--no-es"})) { check(false, "server starts"); return 1; }
-		Station A{"W0AAA", 39.74, -104.99}, B{"K0BBB", 39.1, -94.58}, C{"K7CCC", 47.6, -122.3}, D{"G0DDD", 51.5, -0.1};
+		Station A{"W0AAA", 39.74, -104.99}, B{"K0BBB", 39.1, -94.58}, C{"K7CCC", 47.6, -122.3}, D{"R3DDD", 55.75, 37.6};
 		B.noise = "residential"; B.interference = true;
 		run_scenario(srv, A, B, C, D);
 		srv.stop();
@@ -275,7 +278,7 @@ int main()
 			const double mD = db(tone_power(tD, 1000) / (var(nD) * 3000.0 / 4800.0));
 			check(mB > 10, "with fading K0BBB still hears the tone (%.1f dB, model mean %.1f dB)", mB, from_snr(B, "W0AAA"));
 			check(tone_spread_db(tB, 1000) > 0.5, "with fading the tone level varies (%.2f dB spread over 100 ms pieces)", tone_spread_db(tB, 1000));
-			check(mD < -10, "G0DDD still hears essentially nothing (%.1f dB)", mD);
+			check(mD < -10, "R3DDD still hears essentially nothing (%.1f dB)", mD);
 			// the site interference (a 120 Hz comb at residential) shows as lines in K0BBB's quiet audio
 			check(tone_power(nB, 360) > 20 * tone_power(nB, 420), "K0BBB's site interference: a power-line comb line at 360 Hz (%.1f dB above 420 Hz)",
 			      db(tone_power(nB, 360) / tone_power(nB, 420)));

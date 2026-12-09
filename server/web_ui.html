@@ -262,6 +262,7 @@ footer b { color: var(--muted); font-weight: 600; }
 
 	<section class="card">
 		<h2>Ionosphere <span class="right sub2" id="ioref"></span></h2>
+		<div class="hint" id="iomodel"></div>
 		<div class="iono" id="iono"></div>
 		<div class="row" style="justify-content:space-between">
 			<label class="switch"><input type="checkbox" id="es"><span class="track"></span><span>Random sporadic E</span></label>
@@ -376,7 +377,7 @@ function grid6(lat, lon) {
 	return U[Math.floor(L / 20)] + U[Math.floor(A / 10)] + Math.floor((L % 20) / 2) + Math.floor(A % 10) +
 	       U[Math.floor((L % 2) * 12)].toLowerCase() + U[Math.floor((A % 1) * 24)].toLowerCase();
 }
-const SRC = { swpc: ["SWPC live", "b-swpc"], cache: ["SWPC cache", "b-cache"], manual: ["manual", "b-manual"],
+const SRC = { swpc: ["SWPC live", "b-swpc"], cache: ["SWPC cache", "b-cache"], kc2g: ["KC2G live", "b-swpc"], "kc2g-cache": ["KC2G cache", "b-cache"], manual: ["manual", "b-manual"],
               default: ["default", "b-default"], derived: ["from SFI", "b-derived"] };
 function badge(kind, title) { const s = SRC[kind] || [kind, "b-default"]; return `<span class="badge ${s[1]}" title="${esc(title || "")}">${s[0]}</span>`; }
 
@@ -650,6 +651,20 @@ function render() {
 	// ionosphere
 	const io = S.iono;
 	$("ioref").textContent = io.ref.what + " · " + fmt(io.ref.lat, 1) + ", " + fmt(io.ref.lon, 1);
+	const im = io.model;
+	if (im) {
+		const names = { ccir: "CCIR maps", ursi: "URSI-88 maps", parametric: "parametric fit (0.x)" };
+		let t = "Model: <b>" + esc(names[im.model] || im.model) + "</b>";
+		if (im.live_enabled && im.essn !== null) t += ` · effective sunspot number <b>${fmt(im.essn, 0)}</b> (KC2G${im.source === "cache" ? ", cached" : ""})`;
+		if (im.live_enabled && im.ionosondes_used) {
+			t += ` · ${im.ionosondes_used} live ionosondes`;
+			const c = im.correction_here;
+			if (c && c.nearest) t += c.weight > 0.05
+				? ` · here: foF2 ×${fmt(c.foF2_factor, 2)} from ${esc(c.nearest)} (${fmt(c.nearest_km, 0)} km)`
+				: ` · none near here (nearest ${esc(c.nearest)}, ${fmt(c.nearest_km, 0)} km)`;
+		} else if (!im.live_enabled && im.model !== "parametric") t += " · no live ionosonde data (manual space weather, or --no-iono-live)";
+		$("iomodel").innerHTML = t;
+	}
 	IONO.forEach(([k, n, dsc, u, dd]) => {
 		const e = io[k];
 		$("io-" + k).innerHTML = (k === "foEs" && !(e.value > 0)) ? '<span class="sub2">none here</span>' : fmt(e.value, dd) + `<small>${u}</small>`;

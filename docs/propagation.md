@@ -72,13 +72,44 @@ IGRF-13 2020); civil date ↔ UTC seconds.
 
 ### Ionosphere (`ParametricIono`)
 
+Three climatologies, chosen with `Drivers::model` (server: `--iono-model`):
+
+| Model | foF2 | M(3000)F2 | Use |
+|---|---|---|---|
+| `ccir` (default) | CCIR Report 340 maps (Jones & Gallet numerical maps, 1966–67 coefficients) | CCIR maps | everything; validated below |
+| `ursi` | URSI-88 maps (Rush et al., 1989) | CCIR maps | comparison; no better at the stations checked |
+| `parametric` | atmos's original hand fit (below) | constant 3.0 | the 0.x behaviour, kept for regression |
+
+**The maps** (`hfsim/ccir.hpp`, coefficients generated into `hfsim/ccir_maps.hpp` by `tools/gen_ccir.py`):
+a value is Σ_j U_j(T)·G_j(modip, lat, lon), with T the hour angle (15°·UT − 180°), U_j a Fourier series in
+T (6 harmonics for foF2, 4 for M(3000)F2) and G_j the geographic functions in modified dip latitude
+(modip, from the dip at 300 km in VOACAP's degree-6 field), latitude and longitude. Each month has an R12 = 0
+and an R12 = 100 set, interpolated linearly in R12 (capped at 150, the maps' own limit); months are
+interpolated mid-month to mid-month. The implementation reproduces VOACAP's own routines to every digit
+printed (`tests/ccir_test.cpp` holds 13 reference values computed with VOACAP's Fortran).
+
 | Quantity | Model | Source |
 |---|---|---|
 | foE | 0.9 [(180 + 1.44 R12) cos χ]^0.25 MHz, floor 0.4 MHz at night | Chapman law as given by Davies, *Ionospheric Radio* (1990) — **published** |
-| foF2 | Day/night blend of a noon value and a pre-dawn value, each linear in R12 (capped at 160), with a winter anomaly growing with R12, the day weight following the sun **1 h late**, a crude equatorial-anomaly bump and a poleward fall-off, and a Kp storm reduction (−4 %/Kp step above 3, at ≥ 35° geomagnetic) | **Hand-fitted** to typical mid-latitude ionosonde medians (noon ≈ 5.5 MHz at R12 10, ≈ 10 at R12 150; winter noon > summer noon at high activity; pre-dawn 2.6–5 MHz). No simple published closed form for foF2 is any good, so this is the honest alternative, not IRI |
-| hmF2 | 1490 / M(3000)F2 − 176 km (321 km at M = 3) | Shimazaki (1955), as used by ITU-R P.533 — **published** |
-| M(3000)F2 | constant 3.0 | the textbook mid-latitude value — **decision** |
-| foEs | random patch field: 2°×2° cells × 20-minute slots, probability 0.25 × season × time-of-day × latitude, foEs 4–11 MHz | shape follows the known Es climatology (summer, late morning and evening, mid-latitudes); **the numbers are guesses** |
+| foF2 | the maps above, times a live correction (below), times a Kp storm reduction (−4 %/Kp step above 3, at ≥ 35° geomagnetic) applied only to the part not pinned by a nearby measurement | CCIR / URSI — **published** |
+| M(3000)F2 | the CCIR maps | **published** |
+| hmF2 | 1490 / (M + ΔM) − 176 km, ΔM = 0.18 / (x − 1.4) + 0.096 (R12 − 25) / 150, x = foF2/foE ≥ 1.7; 180–500 km | Bradley & Dudeney (1973), as used by ITU-R P.533 — **published** |
+| foEs | random patch field: 2°×2° cells × 20-minute slots, probability 0.25 × season × time-of-day × latitude, foEs 4–11 MHz | shape follows the known Es climatology; **the numbers are guesses** |
+
+The `parametric` foF2 (unchanged from 0.x): a day/night blend of a noon and a pre-dawn value, each linear in
+R12, with a winter anomaly, an equatorial bump, a poleward fall-off and the same storm term; hmF2 from
+Shimazaki (1955) at M = 3.0 (321 km).
+
+**Live corrections** (`Drivers::obs`, filled by atmos-server from prop.kc2g.com when it runs `--now` with
+the SWPC source): each recent ionosonde measurement gives a ratio measured/map for foF2 (and M(3000)F2).
+At any point the map is multiplied by exp(Σ w·ln r / (0.25 + Σ w)), w = confidence ·
+exp(−(d / 1000 km)²) · exp(−|Δt| / 2 h); ratios are clamped to 0.4–2.5 (M: 0.8–1.25). So a station
+measuring 30 % above the map lifts the map about 24 % at the station, less with distance, nothing beyond
+about 2,000 km, and nothing once the simulated time is hours away from the measurement. The same load
+supplies KC2G's **effective sunspot number** (eSSN, fitted to the world's ionosondes in the last hours),
+which the server uses as R12 unless one is given by hand. Wherever clients are, the nearest live
+ionosondes correct the model there; where none is near (Colorado today: Boulder has not reported since
+2024, the nearest live station is ~2,000 km away), the eSSN-driven maps are the model.
 
 F1 is not modelled separately (it does not set the MUF on HF paths). Sporadic-E patches also blanket F
 rays below their screening frequency.
@@ -288,12 +319,44 @@ What looks off or is uncertain:
 - The **summer-noon 80 m 150 km "1E" mode** is real physics (foE ≈ 3.5 MHz at noon in June) but how
   strong it is depends on the guessed E-layer behaviour near its critical frequency.
 
+## Validation (2026-12-09)
+
+**foF2 against ionosondes.** Monthly-median foF2 by local hour, model against measured (NOAA NCEI SAO
+archive, autoscaled), sunspot number from SILSO (SN v2, 13-month smoothed):
+
+| Station | Years | Measurements | `ccir` log-RMS / bias | `parametric` log-RMS / bias |
+|---|---|---|---|---|
+| Boulder BC840 (40°N, 105°W) | 2010–2024 | 352,839 | 0.118 / +0.005 | 0.132 / +0.031 |
+| Dourbes DB049 (50°N, 5°E) | 2014–2024 | 92,621 | 0.096 / +0.007 | 0.192 / −0.053 |
+| Grahamstown GR13L (33°S, 27°E) | 2014–2024 | 44,234 | 0.142 / +0.046 | 0.196 / −0.026 |
+
+(log-RMS 0.12 ≈ 12 %.) For NVIS the morning matters most: at Boulder in December the maps are right within
+2 % at 07–08 local, where the old hand fit was 30–41 % low (it had 40 m NVIS opening ~1.5 h late). The maps
+run 8–16 % high at Boulder from 09 to 16 local in December, and up to 25 % high at 17–18; Dourbes shows no
+such daytime excess, so no correction was fitted (one tuned to one station would be wrong elsewhere). The
+live corrections exist for exactly this.
+
+**Against VOACAP** (voacapl 0.7.7, same CCIR maps, isotropic antennas, 100 W, residential noise; 3 origins
+× 7 distances × 4 months × 2 sunspot numbers × 24 h × 8 frequencies, 32,256 cases; the scripts are in
+`tools/validate/`): noise agrees within 0.3 dB, MUF within about 5 % (atmos slightly higher on
+short paths), SNR on the upper bands within ±3 dB. On 80/60 m by day at 50–800 km atmos is 6–10 dB weaker
+(ITU-R P.533-style absorption against IONCAP's), and VOACAP's short-path MUF is visibly low (its known weak
+spot).
+
+**Against WSPR** (wspr.live, December 2025, 30–55° latitude, 80/40/30/20 m, ~150 million spots, median SNR
+per mW): atmos follows the shape — the 40 m day/night swing on short paths, 30/20 m short-skip opening only by
+day — with a near-constant offset of +8 to +11 dB on every band, which is the isotropic-antenna/residential
+noise reference against real stations' antennas and noise, not propagation. VOACAP was 20–30 dB below the
+WSPR medians for 30/20 m within 300 km, where WSPR shows the bands open by day: **atmos was not tuned
+toward VOACAP for short paths.** Night medians are survivor-biased (spot counts fall 10–20× at night on
+40 m within 600 km: only the strong paths decode), so they were not used.
+
 ## Accuracy and known weaknesses
 
-- **foF2 is hand-fitted**, not IRI or CCIR maps. Low-latitude and high-latitude behaviour is crude; the
-  equatorial anomaly is a bump, not a structure; there is no longitude/magnetic-declination dependence and
-  no day-to-day variability.
-- **M(3000)F2 and hmF2 are constant** (3.0, 321 km): the real layer is lower by day and higher at night.
+- **foF2 is a monthly median** plus corrections from live ionosondes within ~2,000 km. No day-to-day
+  variability is modelled where no ionosonde is near; the maps are weakest at high latitudes and in the
+  equatorial anomaly (as in VOACAP).
+- **Daytime winter foF2 may run high** over central North America (Boulder: 8–16 %); see *Validation*.
 - **Atmospheric noise** is a shape, not P.372's maps.
 - **Sporadic-E** probabilities and intensities are guesses with the right climatological shape.
 - **Chordal, grey-line focusing, Doppler spread and shift values** are heuristics.
@@ -303,6 +366,26 @@ What looks off or is uncertain:
 - **Mode powers are not individually expressible** in the unchanged DSP (see *Link → Channel*).
 - **One frequency, one instant:** no fade-statistics ensemble, no day-to-day MUF variability (the
   above-MUF curve is deliberately steep for that reason).
-- The README's **accuracy gate** applies here too: none of this has been validated against measurements.
-  The obvious checks are VOACAP/P.533 runs on the same paths, RBN/PSKReporter statistics (in another
-  project here), and WSPR spot SNRs.
+- The README's **accuracy gate** still applies to the signal levels: foF2 is validated against ionosondes
+  and the path model against VOACAP and WSPR (above), but absolute SNRs carry the isotropic-antenna offset
+  noted there.
+
+## Sources and credits
+
+- **CCIR Report 340** foF2 and M(3000)F2 maps: W.B. Jones and R.M. Gallet, *Representation of diurnal and
+  geographic variations of ionospheric data by numerical methods* (1962, 1965), and the CCIR atlas (1966–67).
+  Public domain.
+- **URSI-88** foF2 maps: C.M. Rush, M. Fox, D. Bilitza, K. Davies, L. McNamara, F.G. Stewart, M. PoKempner,
+  *Ionospheric mapping: an update of foF2 coefficients*, Telecommunication Journal 56 (1989).
+- **VOACAP** (NTIA/ITS, G. Lane et al.; public domain) and **voacapl** (J.A. Watson's Linux port, from which
+  the coefficient files were read and against whose routines `ccir.hpp` was checked). No VOACAP code is in
+  atmos: `ccir.hpp` is a new implementation of the published method.
+- **KC2G** (Andrew Rodland), prop.kc2g.com: the live ionosonde collection and the effective sunspot number,
+  fetched at run time, not bundled.
+- **GIRO**, the Global Ionospheric Radio Observatory (Lowell GIRO Data Center, UMass Lowell), and the
+  ionosonde operators behind it: the measurements KC2G republishes.
+- **NOAA NCEI** ionosonde archive (the validation data) and **NOAA SWPC** (SFI, Kp, sunspot numbers).
+- **SILSO**, Royal Observatory of Belgium: sunspot number v2 (validation).
+- **WSPR** network and **wspr.live** (the WSPR database used for validation).
+- **ITU-R P.533** (hmF2 via Bradley & Dudeney 1973), **P.371** (SFI to sunspot number), **P.372** (noise);
+  K. Davies, *Ionospheric Radio* (1990).
