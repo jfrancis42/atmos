@@ -1,22 +1,19 @@
 # atmos — a realistic HF channel simulator (C++17, header-only)
 
-**Version 0.3.0** (2026-12-09; `ATMOS_VERSION` in `include/hfsim/version.hpp`). See [Changes](#changes).
+**Version 2.0.1** (2026-12-09; `ATMOS_VERSION` in `include/hfsim/version.hpp`). See [Changes](#changes).
 
-> **STATUS: pre-release.** This is a working, self-contained library, but it has **not yet
-> passed its accuracy gate** (validation against recorded real off-air HF). Treat the numbers as
-> *plausible stress conditions*, not calibrated truth, and **expect APIs and defaults to change.**
->
-> **Renamed from `hf-channel-sim` (2026-12-04).** The C++ API (namespace `hfsim`, the `hfsim/` include
-> path) is unchanged.
+> This is a working, self-contained library, but it has **not yet
+> passed its accuracy gate** (validation against recorded real off-air
+> HF). Treat the numbers as *plausible stress conditions*, not
+> calibrated truth, and **expect APIs and defaults to change.**
 >
 > **Two "flavors".** (1) The local, same-host channel this library provides, which a host program uses to
 > join two radios/modems on one computer (the library itself does no audio I/O and no networking).
 > (2) A networked server that simulates one 3 kHz HF segment shared by many stations, shaping each ordered
 > station pair's audio from the stations' positions, the frequency, a simulated UTC and manual or live
-> (NOAA SWPC) space weather. Flavor 2 is **work in progress**: its propagation core (stage 1) and a
-> first server, client library and wire protocol (stage 2) exist and are tested on one machine; they have
-> not been used across a LAN, with real modems, or in a container yet. See *Per-station-pair propagation*
-> and *The atmos server* below, and *Roadmap*.
+> (NOAA SWPC, plus live ionosonde data from KC2G) space weather, with a web page and a REST API. Flavor 2
+> runs on one machine, across a LAN and in a container, with people talking through it on atmos-radio
+> (below). See *Per-station-pair propagation* and *The atmos server* below, and *Roadmap*.
 
 `atmos` is a header-only, `std`-only C++17 library (namespace `hfsim`) that degrades a real
 audio-passband waveform the way a **real HF radio path** does — not the way a textbook does. You feed it
@@ -34,6 +31,79 @@ hfsim::Channel ch = hfsim::Channel::residential(9600); // a named scenario prese
 ch.apply(audio, rng);                                  // audio is now degraded in place
 // ... feed `audio` to your receiver / modem and see if it still decodes.
 ```
+
+## atmos-radio and the net simulator: hearing the band
+
+Two programs turn the simulated band into something you can listen to and talk on.
+
+### atmos-radio: a simulated SSB, AM and CW transceiver
+
+[atmos-radio](https://github.com/jfrancis42/atmos-radio) (a separate repository, GPL-3.0) is a
+software-defined HF transceiver that joins an atmos server as one station. You pick a call sign, a
+location, a power and an antenna, and talk to other people through a band that behaves like the real one
+between your two places at that time: a station nearby by day on 40 m is loud and steady, one far away
+is weak and fades, the band noise depends on each station's site, and only one station can talk at a time
+on the frequency.
+
+It's important to understand that atmos-radio (and the atmospheric
+simulator in general) is not a tool that "makes it sound like you're
+on the radio". It's a full simulation of atmospheric and ionospheric
+physics. Meaning that if you connect up a few virtual radios and try
+to talk from one to the other, it will only work if the same
+configuration would work in real life. If you simulate two stations on
+80m 1000 miles apart at local noon, you're both going to hear nothing
+but static. This software does "make it sound like you're on the
+radio", but it does it in a way that a real radio does. If two
+stations are not hearing each other, it may not be a osftware
+problem. It may be a propagation problem.
+
+It's also important to note that I have not tried the Windows client
+on a Windows machine, only under Wine with Linux. It should work, but
+I don't have an easy way to test it. If it doesn't work, open an issue
+and I'll see what I can do. Or better, send me a PR with a fix. I'm
+not a Windows guy.
+
+- **Modes:** USB, LSB, AM and CW. The microphone and speaker (or a headset) are used through SDL2, and the
+  space bar is push-to-talk.
+- **CW from the keyboard:** type the letters and it sends them in Morse, Farnsworth 25/18 wpm by default
+  and adjustable.
+- **Front panel:** a dial, an S-meter, a waterfall of the segment and the other stations on it. Tuning off
+  frequency, or listening to USB on LSB, sounds the way it does on a real receiver.
+- **Reconnects by itself** after any dropped connection, a server restart or a frequency change.
+- **Packages:** `.deb` and AppImage for Linux on x86_64 and arm64, and a zip for Windows (x86_64), on its
+  [releases page](https://github.com/jfrancis42/atmos-radio/releases).
+
+To try it on one machine, start a server and two radios, each with its own call sign and location:
+
+```
+atmos-server --now --khz 7200                     # the band as it is right now, 40 m
+atmos-radio --call W0AAA --lat 39.74 --lon -104.99 --mode lsb    # Denver
+atmos-radio --call W0BBB --lat 38.83 --lon -104.82 --mode lsb    # Colorado Springs
+```
+
+Hold the space bar on one and talk; the other hears you through the simulated path. Across a LAN, give
+each radio `--server HOST` (port 8080). Uses: SSB and CW practice without a licence or an antenna, nets
+and emergency-communications drills under conditions you choose, and hearing what distance, time of day
+or solar conditions do to a signal. A digital modem on the same server shares the frequency with the
+voice stations.
+
+### The net simulator: a 40 m NVIS net you can listen to
+
+`examples/nvis-net/nvis-net.sh` runs a whole amateur radio net on a private atmos server: nine made-up
+stations around Douglas County, Colorado, check in to a Tuesday-morning 40 m NVIS net, give each other
+signal reports and chat, with synthesized voices. Their setups run from 100 W into a dipole down
+to 2 W, plus one station on a vertical, and every transmission starts and ends with the station's call
+sign and town, so you can hear what each place, power and antenna sounds like. The band is modelled at the
+time you choose, with live space weather; at 08:00 in December you hear mostly static, at 10:00 the net
+comes through. The stations and their lines are a text file, so you can write your own net.
+
+```
+cd examples/nvis-net && ./nvis-net.sh            # 13 minutes, to your speakers
+./nvis-net.sh --record net.wav                   # or to a WAV file
+```
+
+With the atmos `.deb` or AppImage it is installed too (`atmos-*.AppImage nvis-net`). Details, options and
+the packages it needs: *Demo: a simulated 40 m NVIS net* below.
 
 ## Why this exists
 
