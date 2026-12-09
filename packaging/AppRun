@@ -1,0 +1,42 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jeff Francis, N0GQ
+#
+# Launcher inside the atmos AppImage. With no subcommand it runs atmos-server; the other programs are
+# subcommands, or a symlink to the AppImage named after one of them (ln -s atmos-*.AppImage atmos-client).
+HERE=$(dirname "$(readlink -f "$0")")
+export PATH="$HERE/usr/bin:$PATH"
+# The bundled libcurl looks for certificates where Ubuntu keeps them; point it at this system's bundle.
+if [ -z "${ATMOS_CA_BUNDLE:-}" ]; then
+	for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem \
+		/etc/pki/tls/cacert.pem /etc/ssl/cert.pem; do
+		[ -r "$f" ] && { export ATMOS_CA_BUNDLE=$f; break; }
+	done
+fi
+EX=$HERE/usr/share/atmos/examples
+usage() {
+	cat <<USE
+atmos AppImage. Usage:
+  $(basename "${APPIMAGE:-atmos.AppImage}") [server] [atmos-server options]   the band server (default)
+                     client    [atmos-client options]   a station from the command line
+                     proptable [proptable options]      path predictions
+                     nvis-net  [options]                the NVIS-net demo (needs sox and espeak-ng or Piper)
+                     listen    [options]                listen to a server through atmos-client
+                     examples  [DIR]                    copy the Python examples and the demo out (default ./atmos-examples)
+                     version | help
+Each program's --help lists its options. Docs: https://github.com/jfrancis42/atmos
+USE
+}
+cmd=$(basename "${ARGV0:-$0}"); cmd=${cmd%.AppImage}
+case "$cmd" in atmos-server|atmos-client|proptable|nvis-net|listen) set -- "${cmd#atmos-}" "$@" ;; esac
+case "${1:-}" in
+	server) shift; exec atmos-server "$@" ;;
+	client) shift; exec atmos-client "$@" ;;
+	proptable) shift; exec proptable "$@" ;;
+	nvis-net) shift; exec "$EX/nvis-net/nvis-net.sh" "$@" ;;
+	listen) shift; exec "$EX/nvis-net/listen.sh" "$@" ;;
+	examples) d=${2:-./atmos-examples}; mkdir -p "$d" && cp -r "$EX"/. "$d"/ && chmod -R u+w "$d" && echo "examples copied to $d"; exit ;;
+	version|--version) exec atmos-server --version ;;
+	help|-h|--help) usage; exit 0 ;;
+esac
+exec atmos-server "$@"

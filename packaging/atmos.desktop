@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=atmos
+GenericName=HF band simulator server
+Comment=Simulated HF band shared by many stations; web page and REST API on port 8080
+Exec=atmos-server --now
+Icon=atmos
+Terminal=true
+Categories=HamRadio;Network;Science;

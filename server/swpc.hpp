@@ -17,6 +17,7 @@
 //
 // Built with -DATMOS_NO_CURL the fetch is compiled out and only the cache (if any) is read.
 #pragma once
+#include <cstdlib>
 #include <cstdio>
 #include <ctime>
 #include <functional>
@@ -66,6 +67,11 @@ inline bool http_get(const std::string &url, std::string &body, std::string &err
 	curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
 	curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+	// Certificate bundle: a libcurl built for one distribution looks for it at that distribution's path
+	// (Debian/Ubuntu: /etc/ssl/certs/ca-certificates.crt), which other distributions lack -- the AppImage
+	// carries Ubuntu's libcurl. ATMOS_CA_BUNDLE (set by the AppImage's launcher) or SSL_CERT_FILE overrides it.
+	for (const char *v : {"ATMOS_CA_BUNDLE", "SSL_CERT_FILE"})
+		if (const char *ca = std::getenv(v); ca && *ca) { curl_easy_setopt(c, CURLOPT_CAINFO, ca); break; }
 	const CURLcode rc = curl_easy_perform(c);
 	long code = 0;
 	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);

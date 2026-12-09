@@ -93,6 +93,26 @@ headers and this README are current.
 
 ## Quick start
 
+### Installing the server (packages)
+
+Each release on GitHub (https://github.com/jfrancis42/atmos/releases) carries two Linux x86_64 packages
+with the same contents: atmos-server, atmos-client, proptable, the NVIS-net demo and the Python examples.
+
+- **`.deb`** (Debian 12+, Ubuntu 22.04+): `sudo apt install ./atmos_2.0.1_amd64.deb`. The programs land in
+  `/usr/bin`, the examples in `/usr/share/atmos/examples`.
+- **AppImage** (any distribution with glibc 2.35 or later; nothing to install):
+  `chmod +x atmos-2.0.1-x86_64.AppImage && ./atmos-2.0.1-x86_64.AppImage --now` runs the server. The
+  other programs are subcommands: `client`, `proptable`, `nvis-net`, `listen`, and `examples [DIR]` copies
+  the examples out; `help` lists them. A symlink named `atmos-client` or `proptable` pointing at the
+  AppImage runs that program. The server's live space weather needs the system's CA certificates
+  (`ca-certificates`); the AppImage finds the usual bundle paths, and `ATMOS_CA_BUNDLE=FILE` names another.
+
+Both are built in an Ubuntu 22.04 container: `packaging/build-deb.sh`, `packaging/build-appimage.sh`
+(podman or docker). The voice and CW transceiver, atmos-radio, has its own packages
+(https://github.com/jfrancis42/atmos-radio).
+
+### The library
+
 Header-only — nothing to build for the library itself. Add the include path and include the composite
 header (which pulls in the four effect headers):
 
@@ -396,6 +416,12 @@ Still to do before a standalone public release:
 
 ## Changes
 
+- **2.0.1 (2026-12-09)** — Packaging: an **AppImage** of the server and its tools beside the `.deb`
+  (`packaging/build-appimage.sh`; subcommands `client`, `proptable`, `nvis-net`, `listen`, `examples`).
+  atmos-server's live fetches (SWPC, KC2G) honour **`ATMOS_CA_BUNDLE`** or **`SSL_CERT_FILE`** as the CA
+  certificate bundle: a libcurl built for one distribution looks for it at that distribution's path, and the
+  AppImage carries Ubuntu's (its launcher sets the variable from the system's bundle, so Fedora and openSUSE
+  fetch too). Nothing else changed.
 - **2.0.0 (2026-12-09)** — **Breaking: a new station protocol, on one port.** atmos-server now listens on
   one port, **8080** (all interfaces by default; `--port`, `--bind`), for the web page, a REST API and the
   stations' audio. The framed TCP protocol on 7373 (protocol 1) is **retired**: stations register over REST

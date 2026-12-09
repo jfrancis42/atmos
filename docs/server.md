@@ -109,6 +109,7 @@ can register (see `docs/api.md`, "Authentication"; put TLS in front before expos
 | `--web-token SECRET` | none (`$ATMOS_WEB_TOKEN`) | admin bearer token (scripts); alone it protects changes only |
 | `--station-password P` | none (`$ATMOS_STATION_PASSWORD`) | registering a station needs `X-Atmos-Station-Password` |
 | `--no-web` | web on | no page and no admin API; the station endpoints stay |
+| (environment) `ATMOS_CA_BUNDLE`, `SSL_CERT_FILE` | the bundle libcurl was built for | CA certificate bundle for the live SWPC/KC2G fetches (the AppImage sets `ATMOS_CA_BUNDLE` itself) |
 | `--web-port`, `--web-bind` | — | 0.x/1.x names, now the same as `--port` / `--bind` (with a warning) |
 
 Ranges (CLI and web API alike): SFI 50–400, Kp 0–9, SSN 0–400, foF2 0.5–30 MHz, foE 0.3–10 MHz, hmF2
