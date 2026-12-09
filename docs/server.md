@@ -108,6 +108,11 @@ can register (see `docs/api.md`, "Authentication"; put TLS in front before expos
 | `--web-public-reads` | off | with a login: the page and the reads stay open, changes need the login |
 | `--web-token SECRET` | none (`$ATMOS_WEB_TOKEN`) | admin bearer token (scripts); alone it protects changes only |
 | `--station-password P` | none (`$ATMOS_STATION_PASSWORD`) | registering a station needs `X-Atmos-Station-Password` |
+| `--tx-password P` | none (`$ATMOS_TX_PASSWORD`) | anyone may register and listen; only a station registered with `X-Atmos-TX-Password` (or the admin login/token) may transmit |
+| `--trusted-proxy ADDR` | none | a reverse proxy at ADDR (repeatable): its `X-Forwarded-For` names the client; exempt from the per-address connection cap |
+| `--allowed-host NAME` | none | with no login or token set, changes are accepted only for an IP address, `localhost` or these names (DNS rebinding; repeatable) |
+| `--max-per-address N` | 4 | live stations one client address may register (0 = no limit; the admin is exempt) |
+| `--restart-min-interval S` | 10 | least seconds between two band restarts or frequency changes |
 | `--no-web` | web on | no page and no admin API; the station endpoints stay |
 | (environment) `ATMOS_CA_BUNDLE`, `SSL_CERT_FILE` | the bundle libcurl was built for | CA certificate bundle for the live SWPC/KC2G fetches (the AppImage sets `ATMOS_CA_BUNDLE` itself) |
 | `--web-port`, `--web-bind` | — | 0.x/1.x names, now the same as `--port` / `--bind` (with a warning) |
@@ -183,15 +188,59 @@ switches, VOX and recompute settings (they shape the per-station DSP state; none
 **The HTTP server** (`server/http.hpp`) is deliberately small: HTTP/1.1, GET/HEAD/POST/PATCH/DELETE, bodies
 by `Content-Length` only, keep-alive and pipelining, and the WebSocket upgrade (after the 101 the socket is
 handed to the audio I/O thread). It is bounded so that a bad or hostile client cannot hurt the audio:
-request head ≤ 16 KiB and 100 header lines, body ≤ 64 KiB, 64 connections, 10 s for a request to arrive,
-30 s idle keep-alive. It is one thread doing non-blocking `poll()`; it never blocks on a client, and it
+request head ≤ 16 KiB and 100 header lines, body ≤ 64 KiB, 64 connections (8 per client address, a
+`--trusted-proxy` exempt), 10 s for a request to arrive, 30 s idle keep-alive (5 s once 48 connections are
+open). It is one thread doing non-blocking `poll()`; it never blocks on a client, and it
 touches the mixer only through a snapshot copy and short locks. The SWPC fetch runs on the space-weather
 thread, never on the web or mixer thread.
 
 **Security.** All authentication is **off by default**: anyone who can reach the port can change the band
-and register stations. The switches (`--web-user`/`--web-password`, `--web-token`, `--station-password`)
-are described in `docs/api.md`. Plain HTTP sends them readable: expose the port beyond a trusted LAN only
-behind a TLS proxy. Changes and refused credentials are logged with the client address.
+and register stations. The switches (`--web-user`/`--web-password`, `--web-token`, `--station-password`,
+`--tx-password`) and the limits are described in `docs/api.md` ("Authentication", "Running a server in
+public"). Plain HTTP sends them readable: expose the port beyond a trusted LAN only behind a TLS proxy (next
+section). Changes and refused credentials are logged with the client address.
+
+### Behind nginx with TLS
+
+A public server: read-only for everyone, changes with the login, transmitting with the TX password, behind
+nginx on 443 (TLS) and 80 (plain, for clients that cannot do TLS; they warn). The server itself stays on
+8080, which needs no root; the clients try 443, then 80, then 8080.
+
+```
+ATMOS_WEB_USER=admin ATMOS_WEB_PASSWORD='long random secret' ATMOS_TX_PASSWORD='another one' \
+  atmos-server --now --bind 127.0.0.1 --port 8080 --web-public-reads --trusted-proxy 127.0.0.1 --state /var/lib/atmos/settings.json
+```
+
+```nginx
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+# no query strings in the log: a WebSocket URL can carry a station token (?token=)
+log_format atmos '$remote_addr [$time_local] "$request_method $uri" $status $body_bytes_sent';
+
+server {
+    listen 80;
+    listen 443 ssl;
+    server_name atmos.example.org;
+    ssl_certificate     /etc/ssl/atmos/fullchain.pem;
+    ssl_certificate_key /etc/ssl/atmos/privkey.pem;
+    access_log /var/log/nginx/atmos.log atmos;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;                       # WebSockets need 1.1 and the two upgrade headers
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr; # replaced, not appended: a client cannot forge it
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 1h;                        # an audio socket lives for hours
+        proxy_send_timeout 1h;
+        proxy_buffering off;                          # audio must not wait in a buffer
+    }
+}
+```
+
+Port 80 serves the API rather than redirecting to https, because the clients fall back to it. Browsers that
+type the plain name get the plain page; the page warns when it is on plain HTTP and you are signed in.
 
 ## The audio WebSocket (protocol 2)
 
@@ -350,9 +399,8 @@ a pair is about 8× cheaper. Measured on this machine only; the container's core
   direction). A 48 kHz client resamples on its side.
 - **No AGC, no SSB filter, no radio offsets** (frequency offset, clock ppm) — simplex-sim has these as
   per-receiver options; they are not ported yet. There is no ALC either.
-- **No TLS.** All authentication is off by default; the optional login, token and station password cross
-  plain HTTP readable (`docs/api.md`). Put a TLS proxy in front before exposing the port beyond a trusted
-  LAN. The client library speaks `ws://` only.
+- **No TLS in the server itself.** The optional login, token and passwords cross plain HTTP readable
+  (`docs/api.md`): terminate TLS in a reverse proxy (above) before exposing the port beyond a trusted LAN. The client library speaks `ws://` only.
 - **One segment per process.** Several segments = several processes on different ports.
 - **Stations are not persisted** across a server restart (clients register again by themselves).
 - **The propagation model** is the stage-1 parametric approximation; see `docs/propagation.md` for what

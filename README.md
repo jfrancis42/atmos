@@ -330,8 +330,10 @@ and register stations; the page and the startup log say so. Switches: `--web-use
 `$ATMOS_WEB_USER`/`$ATMOS_WEB_PASSWORD`, `--web-password-file`), an HTTP Basic login for the page and the
 admin API, which by default also covers reads (`--web-public-reads` to open them); `--web-token`
 (`$ATMOS_WEB_TOKEN`), an admin token for scripts; `--station-password` (`$ATMOS_STATION_PASSWORD`) to
-restrict who can register. It is plain HTTP: passwords and tokens cross the network readable, so put a TLS
-proxy in front before exposing the port beyond a trusted LAN.
+restrict who can register; `--tx-password` (`$ATMOS_TX_PASSWORD`) so that anyone may listen but only stations
+with the password may transmit. Anyone without the admin login sees other stations' positions rounded to about
+10 km. It is plain HTTP: passwords and tokens cross the network readable, so put a TLS proxy in front before
+exposing the port beyond a trusted LAN (`docs/server.md`, "Behind nginx with TLS", with `--trusted-proxy`).
 
 A `Containerfile` in the repository root builds the server into an image (`podman build -t atmos-server
 -f Containerfile .`; `podman run -d -p 8080:8080 -v atmos-state:/state atmos-server`). By default the

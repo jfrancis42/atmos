@@ -37,6 +37,7 @@ it, and register stations. The page and the startup log say so. Three independen
 | `--web-user NAME --web-password PASS` (or `$ATMOS_WEB_USER` / `$ATMOS_WEB_PASSWORD`, or `--web-password-file FILE`) | the admin endpoints, and **also the page and every read** unless `--web-public-reads` | HTTP Basic: `Authorization: Basic base64(user:password)` |
 | `--web-token SECRET` (or `$ATMOS_WEB_TOKEN`) | the admin changes; with a token alone the page and reads stay open | `Authorization: Bearer SECRET` |
 | `--station-password P` (or `$ATMOS_STATION_PASSWORD`) | registering a station | `X-Atmos-Station-Password: P` on `POST /api/stations` |
+| `--tx-password P` (or `$ATMOS_TX_PASSWORD`) | **transmitting**: anyone may register and listen; a station registered without it is receive-only | `X-Atmos-TX-Password: P` on `POST /api/stations` (the admin login/token also counts) |
 
 - With a login **and** a token, either one authorises an admin request (the token is meant for scripts).
 - A request that needs credentials and lacks them gets **401** with `WWW-Authenticate: Basic realm="atmos"`
@@ -48,7 +49,45 @@ it, and register stations. The page and the startup log say so. Three independen
   /api/stations/{id}`, its WebSocket) are authorised by the **session token** it got when it registered.
   The admin credentials also work for `PATCH`/`DELETE` on any station.
 - `GET /api/state` reports what is switched on: `"auth": {"login", "token", "reads_need_login",
-  "station_password"}` and `"auth_required"` (true when any admin credential is set).
+  "station_password", "tx_password"}` and `"auth_required"` (true when any admin credential is set).
+- **Read-only for everyone, read/write with the password:** `--web-user U --web-password P --web-public-reads`
+  (anyone may look; every change needs the login), plus `--tx-password T` (anyone may listen; only stations
+  that know `T` may transmit).
+- **Receive-only stations.** With `--tx-password`, a registration without `X-Atmos-TX-Password` (or the admin
+  credentials) succeeds with `"tx_allowed": false`: the server ignores that station's PTT flag and audio, so
+  it is never keyed and nobody hears it. A **wrong** TX password is refused (401) rather than quietly
+  registered receive-only, so a typo is noticed. `tx_allowed` is in the registration answer, the `welcome`
+  event, the station JSON and the `status` event's `you`; clients older than 2.0.2 ignore it.
+- **Public positions.** Anyone not presenting the admin credentials sees **other** stations' positions rounded
+  to 0.1° (about 10 km) and distances rounded to 10 km, in every read: the station list, `/api/state` and the
+  audio socket's `status` events. Exact distances from several listeners would otherwise give a station's
+  position away. A station's own position comes back exact in its own registration, `GET` and `PATCH`
+  answers; the admin login/token sees everything exact; the propagation always uses the exact values.
+  `/api/state` says which in `"positions"`. With no credentials configured at all, everyone sees the rounded
+  view.
+- **Failed credentials are throttled:** 10 failures (admin login or token, station or TX password, station
+  token) from one client address within 5 minutes hold that address off with **429** for 5 minutes, including
+  its right password. Refused changes are logged at most once per address per 10 s, with a count.
+
+### Running a server in public
+
+- Put it behind a TLS reverse proxy (nginx: `docs/server.md`, "Behind nginx with TLS"). The atmos clients
+  (2.0.2 and later) try `https://host` (443) first, then `http://host` (80), then `http://host:8080`, and warn
+  when they end up on plain HTTP.
+- Tell the server about the proxy: `--trusted-proxy ADDR` (repeatable). Then the proxy's `X-Forwarded-For` (the
+  last hop) names the client in the log and for the per-address limits, and the proxy is exempt from the
+  per-address connection cap. **Without it every client counts as the proxy:** four stations would fill the
+  per-address station limit for everybody, and one password guesser would lock everyone out. The server logs a
+  warning the first time a request with `X-Forwarded-For` arrives from an untrusted address.
+- Per-address limits: 8 HTTP connections, `--max-per-address` live stations (default 4; the admin is
+  exempt). Band restarts at most one per `--restart-min-interval` (default 10 s).
+- **DNS rebinding:** with **no** login or token set, the admin endpoints accept changes only for a `Host` that
+  is an IP address, `localhost`, or a name given with `--allowed-host` (repeatable); any other name gets
+  **421**. This stops a web page in a LAN user's browser from reaching an open server through a name of its
+  own. With a login or token set, the credentials already stop it.
+- Anonymous reads do not show the state-file path or the cache directory.
+- Prefer the station token in the `X-Atmos-Station-Token` header; the `?token=` form for WebSockets ends up in
+  proxy access logs (the nginx example logs paths without query strings).
 
 > **Plain HTTP sends the password and the tokens readable by anyone on the path.** Basic authentication is
 > base64, not encryption. Use these switches as a lock on a network you trust, and put a TLS proxy (nginx,
@@ -186,8 +225,9 @@ Registering is open unless `--station-password` is set; admin credentials are ne
 - required: `call` (1–16 of A–Z 0–9 / -, upper-cased; unique on the frequency), `lat` (−90…90), `lon`
   (−180…180).
 - `noise`: `business` (also `urban`, `industrial`, `city`) \| `residential` (default) \| `rural` \| `quiet`.
-- `antenna`: `type` = `isotropic` \| `dipole` (default, 10 m) \| `vertical` \| `yagi` \| `loop`, with `height_m`,
-  and `gain_dbi`, `fb_db`, `azimuth_deg`, `efficiency_db` as in `hfprop.hpp`'s `Antenna`.
+- `antenna`: `type` = `isotropic` \| `dipole` (default, 10 m) \| `vertical` \| `yagi` \| `loop`, with `height_m`
+  (0–300), and `gain_dbi` (−10…25), `fb_db` (0–60), `azimuth_deg` (−360…360), `efficiency_db` (−30…0) as in
+  `hfprop.hpp`'s `Antenna`. Numbers must be finite JSON numbers (no `NaN`, `Infinity`).
 - `tx_w`: watts, (0, 10000], default 100. `keying`: `vox` (default: keyed by the PTT flag **or** audio above
   the VOX threshold, 20 ms hang) or `ptt` (the flag only). `interference`: site interference for this
   receiver (default true).
@@ -207,9 +247,10 @@ Registering is open unless `--station-password` is set; admin credentials are ne
 ```
 
 Keep `token` (128 random bits): it authorises everything else this station does. Then open `ws_url` on the
-same host and port. Errors: **400** (a field, with its name in the message), **401** (station password),
-**409** (that call is already on the frequency), **415**, **503** with `Retry-After` (server full,
-`--max-stations`).
+same host and port. The answer also has `"tx_allowed"` (false: registered receive-only, see
+Authentication). Errors: **400** (a field, with its name in the message), **401** (station password, or a
+wrong TX password), **409** (that call is already on the frequency), **415**, **429** (this client address
+already has `--max-per-address` stations), **503** with `Retry-After` (server full, `--max-stations`).
 
 **Grace period.** A registration whose audio WebSocket is closed (or never opened) for `--station-grace`
 seconds (default **30**) is removed. Within it a reconnecting client keeps its id, token and settings, and
@@ -256,16 +297,17 @@ on success; **401** wrong token, **404** no such station, **400** missing upgrad
 | 200 / 201 / 202 | done / registered / SWPC fetch started |
 | 101 | WebSocket accepted |
 | 400 | invalid JSON or field (the message names it), bad WebSocket handshake |
-| 401 | credentials missing or wrong (admin login/token, station token, station password) |
+| 401 | credentials missing or wrong (admin login/token, station token, station or TX password) |
 | 404 | no such path or station |
 | 405 | wrong method (`Allow` says which) |
 | 408 | the request did not arrive within 10 s |
 | 409 | `confirm` missing on a disruptive endpoint; call sign taken; `centre_khz` in `/api/settings` |
 | 411 / 413 / 415 / 431 | no Content-Length / body over 64 KiB / not `application/json` / head over 16 KiB or 100 lines |
 | 426 | WebSocket version other than 13 |
-| 429 | band restart within 3 s of the last (`Retry-After`) |
+| 421 | a change for a `Host` that is not an address, `localhost` or `--allowed-host`, on a server with no credentials set |
+| 429 | band restart within `--restart-min-interval` of the last; too many failed credentials from this address; too many stations from this address (`Retry-After` where it applies) |
 | 501 | `Transfer-Encoding` (chunked bodies are not supported) |
-| 503 | server full (stations), or more than 64 HTTP connections |
+| 503 | server full (stations), or more than 64 HTTP connections, or more than 8 from one address |
 
 ## Rate limits
 
@@ -273,8 +315,11 @@ on success; **401** wrong token, **404** no such station, **400** missing upgrad
   refresh still happens, but each file is fetched only when its normal interval is due (SFI 1 h, Kp 15
   min, SSN 1 day; `"forced": false` in the reply). NOAA's servers are not ours to hammer, and the page may be
   public.
-- **Band restarts** (`/api/frequency`, `/api/restart`): one every 3 s (**429** + `Retry-After`).
-- No other limits; the HTTP server caps connections (64), request sizes and times (see `docs/server.md`).
+- **Band restarts** (`/api/frequency`, `/api/restart`): one per `--restart-min-interval`, default 10 s
+  (**429** + `Retry-After`).
+- **Failed credentials:** 10 in 5 minutes from one address → **429** for 5 minutes.
+- **Per address:** 8 HTTP connections, `--max-per-address` live stations (default 4).
+- The HTTP server also caps connections (64 in all), request sizes and times (see `docs/server.md`).
 
 ## Persistence
 
