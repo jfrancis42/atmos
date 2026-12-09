@@ -5,7 +5,7 @@ CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 INCLUDE   = -I ../include
 HEADERS   = $(wildcard ../include/hfsim/*.hpp) $(wildcard ../include/atmos/*.hpp)
-BINS      = smoke hfgeo_test hfprop_test server_test web_test
+BINS      = smoke hfgeo_test hfprop_test ccir_test server_test web_test
 
 all: $(BINS)
 
@@ -19,6 +19,7 @@ test: $(BINS) server
 	./smoke
 	./hfgeo_test
 	./hfprop_test
+	./ccir_test
 	./server_test
 	./web_test
 

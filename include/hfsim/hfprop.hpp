@@ -9,8 +9,10 @@
 // enhancement, auroral degradation — closes a link budget for each, and turns the result into an
 // hfsim::Channel that the existing per-sample DSP (hfchan.hpp / hfstream.hpp, UNCHANGED) consumes.
 //
-// THIS IS AN APPROXIMATION, NOT IRI AND NOT VOACAP. The ionosphere is a cheap parametric model driven by
-// SFI/SSN/Kp; the loss terms follow the structure of ITU-R P.533 (free-space loss + D-layer absorption +
+// THIS IS AN APPROXIMATION, NOT IRI AND NOT VOACAP. The ionosphere is, by default, the CCIR numerical
+// maps of foF2 and M(3000)F2 (the climatology inside IRI and VOACAP; hfsim/ccir.hpp) driven by R12, with
+// live ionosonde corrections when the server has them (IonoObs below); the older hand-fitted model is kept
+// as IonoModel::Parametric. The loss terms follow the structure of ITU-R P.533 (free-space loss + D-layer absorption +
 // above-MUF loss + ground-reflection loss + an empirical excess-loss term) with simplified inputs. Expect
 // it to get the qualitative band behaviour right (what is open, roughly when, roughly how strong) and the
 // absolute levels within ~10 dB on a good day. Every formula below cites where it came from, and says so
@@ -25,10 +27,12 @@
 #include <complex>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+#include "hfsim/ccir.hpp"
 #include "hfsim/hfchan.hpp"
 #include "hfsim/hfgeo.hpp"
 #include "hfsim/hfnoise.hpp"
@@ -40,8 +44,26 @@ namespace prop {
 // Inputs
 // =====================================================================================================
 
-// Space-weather drivers. Negative / zero override fields mean "use the parametric model".
+// One ionosonde measurement (e.g. from prop.kc2g.com, which relays the GIRO network): where, when, and
+// how much to trust it. The model turns each into a correction factor against its own climatology at that
+// place and time, and spreads the factors to nearby control points (see ParametricIono::correction()).
+struct IonoObs {
+	std::string code, name;   // URSI station code (e.g. "BC840") and a readable name
+	double lat = 0, lon = 0;  // degrees, east positive
+	double t = 0;             // measurement time, UTC seconds
+	double foF2 = 0;          // MHz (<= 0: unusable)
+	double m3000 = 0;         // M(3000)F2 (<= 0: not given)
+	double conf = 1;          // 0..1, the autoscaling confidence (KC2G "cs" / 100)
+};
+using IonoObsSet = std::vector<IonoObs>;
+
+// Which ionosphere climatology to use. Ccir (default): the CCIR Report 340 maps. Parametric: atmos's
+// original hand-fitted model (kept for comparison and for reproducing results made with atmos < 2.0).
+enum class IonoModel { Ccir, Ursi, Parametric };
+
+// Space-weather drivers. Negative / zero override fields mean "use the model".
 struct Drivers {
+	IonoModel model = IonoModel::Ccir;
 	double sfi = 120;       // 10.7 cm solar flux (sfu)
 	double ssn = -1;        // smoothed sunspot number R12; < 0 => derived from sfi (ITU-R P.371 relation)
 	double kp = 2;          // planetary K index 0..9
@@ -52,7 +74,14 @@ struct Drivers {
 	double hmF2_km = 0;     // F2 peak height (used as the mirror height for hop geometry)
 	double foEs_mhz = 0;    // sporadic-E: > 0 => an Es layer of this foEs exists everywhere (deterministic)
 	double muf3000_mhz = 0; // MUF(3000)F2; > 0 => foF2 = muf3000 / M(3000)F2 everywhere
-	double m3000 = 3.0;     // M(3000)F2 factor (MUF(3000) / foF2). 3.0 is the textbook mid-latitude value.
+	double m3000 = 0;       // M(3000)F2 factor (MUF(3000) / foF2); > 0 => this value everywhere, <= 0 => the
+	                        // CCIR map (IonoModel::Ccir) or the textbook 3.0 (IonoModel::Parametric)
+	// Live ionosonde measurements (null or empty => climatology only). Shared, so copying Drivers is cheap.
+	std::shared_ptr<const IonoObsSet> obs;
+	double obs_radius_km = 1000;   // a measurement's influence falls off as exp(-(d / radius)^2)
+	double obs_tau_s = 7200;       // ... and as exp(-|t - t_obs| / tau): old news fades, and a simulated
+	                               // time far from the measurements gets the climatology alone
+	double obs_prior = 0.25;       // weight of the climatology against the measurements' total weight
 	// Sporadic-E random patch field (used only when foEs_mhz <= 0). es_random = false => no Es at all.
 	bool es_random = true;
 	uint64_t es_seed = 1;
@@ -134,28 +163,89 @@ inline double hash01(uint64_t x) {
 }
 }  // namespace detail
 
-// ParametricIono — the cheap SFI/SSN/Kp-driven model.
+// ParametricIono — the ionosphere model (the name predates the CCIR maps; kept for API stability).
 //
+//  foF2 : IonoModel::Ccir (default) — the CCIR Report 340 monthly-median maps (hfsim/ccir.hpp), any place,
+//         hour and month, linear in R12 up to 150. IonoModel::Parametric — atmos's original hand fit to
+//         Boulder-like mid-latitude medians (noon ~5.5 MHz at R12=10 to ~10 at R12=150, winter anomaly,
+//         pre-dawn ~2.6-5 MHz, day/night blend on the solar zenith angle one hour earlier, a crude
+//         latitude shape). Either way Kp > 3 lowers foF2 by 4 %/Kp-step at geomagnetic latitudes over
+//         35 deg (the negative storm phase, fully by 60 deg): the maps are quiet-time medians.
+//         Then, when Drivers::obs holds live ionosonde measurements, the result is CORRECTED: each
+//         measurement gives the ratio measured / modelled at its own place and time; a control point takes
+//         the weighted mean of the log-ratios of the measurements near it in space and time, shrunk toward
+//         no correction by Drivers::obs_prior (see correction()). A station with a good ionosonde within a
+//         few hundred km therefore follows the measurement; one with none nearby keeps the climatology.
+//  M(3000)F2 : the CCIR map (Ccir) or 3.0 (Parametric), Drivers::m3000 > 0 overrides; corrected like foF2
+//         when measurements carry it (the correction is limited to +-20 %).
+//  hmF2 : ITU-R P.533 (Bradley & Dudeney 1973): hmF2 = 1490 / (M(3000)F2 + dM) - 176 km,
+//         dM = 0.18 / (x - 1.4) + 0.096 (R12 - 25) / 150, x = foF2 / foE (>= 1.7). Parametric keeps the
+//         older Shimazaki form without dM (with M = 3 that is a constant 321 km).
 //  foE  : Chapman-layer law as given by Davies ("Ionospheric Radio", 1990):
 //           foE = 0.9 [ (180 + 1.44 R12) cos(chi) ]^0.25  MHz,   floored at 0.4 MHz at night.
-//  foF2 : NO simple published closed form exists that is any good; this is HAND-FITTED to typical
-//         mid-latitude (~40 deg) ionosonde medians (Boulder-like): noon  ~5.5 MHz at R12=10 and ~10 at
-//         R12=150 (annual mean), with the WINTER ANOMALY (winter noon higher than summer noon, more so at
-//         high solar activity: R12=150 gives ~12 winter / ~8.5 summer), and pre-dawn ~2.6 MHz (R12=10) to
-//         ~5 MHz (R12=150), summer nights higher than winter nights. R12 is capped at 160 (the foF2
-//         saturation used by ITU-R P.1239). Day/night blend follows the solar zenith angle one hour EARLIER
-//         (the F2 layer lags the sun) through a smooth step from 12 deg below to 20 deg above the horizon.
-//         A crude latitude shape: the equatorial-anomaly crests (~15 deg) are ~25 % higher, and foF2 falls
-//         off poleward of ~55 deg. Kp > 3 lowers foF2 by 4 %/Kp-step at geomagnetic latitudes over 35 deg
-//         (the negative storm phase), fully by 60 deg.
-//  hmF2 : Shimazaki (1955), as used by ITU-R P.533/P.1239: hmF2 = 1490 / M(3000)F2 - 176 km. With the
-//         constant M(3000)F2 = 3 this is 321 km day and night (the real layer is lower by day and higher
-//         at night; holding M constant is the recorded simplification).
-//  M(3000)F2 : constant (Drivers::m3000, 3.0), the decision recorded in docs/propagation.md.
 //  foEs : sporadic-E as a random PATCH FIELD (see es_patch()).
 struct ParametricIono : IonoSource {
 	Drivers drv;
-	explicit ParametricIono(const Drivers &d = Drivers()) : drv(d) {}
+	// One usable measurement with its log-ratios against this model's climatology (computed once).
+	struct Ref { const IonoObs *o; double lr_f, lr_m; double cx, cy, cz; };
+	std::vector<Ref> refs;
+	explicit ParametricIono(const Drivers &d = Drivers()) : drv(d) {
+		if (!drv.obs) return;
+		for (const IonoObs &o : *drv.obs) {
+			if (!(o.foF2 > 0) || !(o.conf > 0)) continue;
+			const double base = climate_foF2(o.lat, o.lon, o.t);
+			if (!(base > 0)) continue;
+			Ref r{&o, std::log(std::clamp(o.foF2 / base, 0.4, 2.5)), 0, 0, 0, 0};
+			if (o.m3000 > 0) r.lr_m = std::log(std::clamp(o.m3000 / climate_m3000(o.lat, o.lon, o.t), 0.8, 1.25));
+			unit(o.lat, o.lon, r.cx, r.cy, r.cz);
+			refs.push_back(r);
+		}
+	}
+	// refs point into *drv.obs, which is shared and immutable: a copy shares obs, so its refs stay valid.
+	static void unit(double lat, double lon, double &x, double &y, double &z) {
+		const double a = deg2rad(lat), b = deg2rad(lon);
+		x = std::cos(a) * std::cos(b); y = std::cos(a) * std::sin(b); z = std::sin(a);
+	}
+	// The live correction at a point: multiplicative factors for foF2 and M(3000), the total measurement
+	// weight (0 = none applies) and the most influential station. Weight of measurement i:
+	//   w_i = conf_i * exp(-(d_i / radius)^2) * exp(-|t - t_i| / tau);  factor = exp(sum w_i lr_i / (prior + sum w_i))
+	struct Correction { double f = 1, m = 1, weight = 0; const IonoObs *nearest = nullptr; double nearest_km = 0; };
+	Correction correction(double lat, double lon, double t) const {
+		Correction c;
+		if (refs.empty()) return c;
+		double x, y, z; unit(lat, lon, x, y, z);
+		double sw = 0, sf = 0, sm = 0, swm = 0, best = 0;
+		for (const Ref &r : refs) {
+			const double d = 6371.0 * std::acos(std::clamp(x * r.cx + y * r.cy + z * r.cz, -1.0, 1.0));
+			const double q = d / drv.obs_radius_km;
+			if (q > 4) continue;
+			const double w = r.o->conf * std::exp(-q * q) * std::exp(-std::fabs(t - r.o->t) / drv.obs_tau_s);
+			if (w < 1e-6) continue;
+			sw += w; sf += w * r.lr_f;
+			if (r.o->m3000 > 0) { swm += w; sm += w * r.lr_m; }
+			if (w > best) { best = w; c.nearest = r.o; c.nearest_km = d; }
+		}
+		if (sw <= 0) return c;
+		c.weight = sw;
+		c.f = std::exp(sf / (drv.obs_prior + sw));
+		if (swm > 0) c.m = std::exp(sm / (drv.obs_prior + swm));
+		return c;
+	}
+	// Climatology alone (no overrides, no storm, no live correction): the maps or the hand fit.
+	double climate_foF2(double lat, double lon, double t) const {
+		if (drv.model != IonoModel::Parametric) {
+			int doy; double h; utc_doy_hour(t, doy, h);
+			return ccir::f2(lat, lon, doy, h, drv.r12(), drv.model == IonoModel::Ursi ? ccir::F2Maps::Ursi : ccir::F2Maps::Ccir).foF2;
+		}
+		return parametric_foF2(lat, lon, t);
+	}
+	double climate_m3000(double lat, double lon, double t) const {
+		if (drv.model != IonoModel::Parametric) {
+			int doy; double h; utc_doy_hour(t, doy, h);
+			return ccir::f2(lat, lon, doy, h, drv.r12()).m3000;
+		}
+		return 3.0;
+	}
 
 	double foE(double lat, double lon, double t) const {
 		if (drv.foE_mhz > 0) return drv.foE_mhz;
@@ -163,9 +253,8 @@ struct ParametricIono : IonoSource {
 		const double v = c > 0 ? 0.9 * std::pow((180.0 + 1.44 * R) * c, 0.25) : 0.0;
 		return std::max(v, 0.4);
 	}
-	double foF2(double lat, double lon, double t) const {
-		if (drv.foF2_mhz > 0) return drv.foF2_mhz;
-		if (drv.muf3000_mhz > 0) return drv.muf3000_mhz / drv.m3000;
+	// atmos < 2.0 hand-fitted foF2 (IonoModel::Parametric), without the storm factor.
+	double parametric_foF2(double lat, double lon, double t) const {
 		const double R = std::min(drv.r12(), 160.0);
 		// season: anomaly applies at mid latitudes (weight 1 between 25 and 60 deg, tapering outside)
 		const double alat = std::fabs(lat);
@@ -180,16 +269,36 @@ struct ParametricIono : IonoSource {
 		double f = fnight + (fday - fnight) * w;
 		// latitude shape (crude): equatorial-anomaly crests and the high-latitude fall-off
 		f *= 1.0 + 0.25 * std::exp(-std::pow((alat - 15.0) / 12.0, 2.0)) * w - 0.20 * detail::smoothstep(55, 75, alat);
-		// geomagnetic storm (negative phase) at mid/high geomagnetic latitude
-		const double ml = std::fabs(geomag_lat_deg(lat, lon));
-		f *= 1.0 - 0.04 * std::max(0.0, drv.kp - 3.0) * detail::smoothstep(35, 60, ml);
 		return f;
+	}
+	// Geomagnetic storm (negative phase) at mid/high geomagnetic latitude: the maps are quiet-time medians.
+	double storm_factor(double lat, double lon) const {
+		const double ml = std::fabs(geomag_lat_deg(lat, lon));
+		return 1.0 - 0.04 * std::max(0.0, drv.kp - 3.0) * detail::smoothstep(35, 60, ml);
+	}
+	double m3000(double lat, double lon, double t) const {
+		if (drv.m3000 > 0) return drv.m3000;
+		return climate_m3000(lat, lon, t) * correction(lat, lon, t).m;
+	}
+	double foF2(double lat, double lon, double t) const {
+		if (drv.foF2_mhz > 0) return drv.foF2_mhz;
+		if (drv.muf3000_mhz > 0) return drv.muf3000_mhz / m3000(lat, lon, t);
+		const Correction c = correction(lat, lon, t);
+		// A measurement already includes any storm: apply the storm factor only to the share of the value
+		// the climatology still decides.
+		const double share = c.weight / (drv.obs_prior + c.weight);
+		const double storm = 1.0 + (storm_factor(lat, lon) - 1.0) * (1.0 - share);
+		return climate_foF2(lat, lon, t) * c.f * storm;
 	}
 	double hmF2(double lat, double lon, double t) const {
 		if (drv.hmF2_km > 0) return drv.hmF2_km;
-		(void)lat; (void)lon; (void)t;
-		return 1490.0 / drv.m3000 - 176.0;
+		const double M = m3000(lat, lon, t);
+		if (drv.model == IonoModel::Parametric) return 1490.0 / M - 176.0;
+		const double x = std::max(foF2(lat, lon, t) / foE(lat, lon, t), 1.7);
+		const double dM = 0.18 / (x - 1.4) + 0.096 * (std::min(drv.r12(), 150.0) - 25.0) / 150.0;
+		return std::clamp(1490.0 / (M + dM) - 176.0, 180.0, 500.0);
 	}
+
 	// Sporadic-E patch field. A 2 x 2 degree cell holds an intense Es patch for a 20-minute slot with
 	// probability p = 0.25 * season * local-time * latitude, where season = 1 at midsummer falling to 0.15
 	// in winter (a small secondary midwinter bump), local time peaks late morning and early evening with a
@@ -215,7 +324,7 @@ struct ParametricIono : IonoSource {
 	IonoPoint at(double lat, double lon, double t) const override {
 		IonoPoint p;
 		p.foF2 = foF2(lat, lon, t); p.foE = foE(lat, lon, t); p.hmF2 = hmF2(lat, lon, t);
-		p.foEs = es_patch(lat, lon, t); p.m3000 = drv.m3000;
+		p.foEs = es_patch(lat, lon, t); p.m3000 = m3000(lat, lon, t);
 		return p;
 	}
 };

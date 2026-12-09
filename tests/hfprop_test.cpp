@@ -54,14 +54,22 @@ int main()
 		Drivers st8 = d; st8.kp = 8; ParametricIono ios(st8);
 		chk("Kp 8 lowers foF2 at high geomag latitude (Iceland)", ios.foF2(64, -20, dec_noon) < 0.85 * io.foF2(64, -20, dec_noon));
 		chk("Kp 8 leaves the geomagnetic equator alone", near(ios.foF2(0, -75, dec_noon), io.foF2(0, -75, dec_noon), 1e-9));
-		chk("hmF2 = Shimazaki 1490/M - 176 (321 km at M=3)", near(io.hmF2(39.74, -104.99, dec_noon), 1490.0 / 3 - 176, 1e-9));
+		{
+			Drivers dp = d; dp.model = IonoModel::Parametric; ParametricIono iop(dp);
+			chk("Parametric: hmF2 = Shimazaki 1490/M - 176 (321 km at M=3)", near(iop.hmF2(39.74, -104.99, dec_noon), 1490.0 / 3 - 176, 1e-9));
+		}
+		chk("CCIR: winter-noon hmF2 is in 200-320 km (Bradley-Dudeney from the M(3000) map)", io.hmF2(39.74, -104.99, dec_noon) > 200 && io.hmF2(39.74, -104.99, dec_noon) < 320);
+		chk("CCIR: the night layer is higher than the noon layer", io.hmF2(39.74, -104.99, dec_midnight) > io.hmF2(39.74, -104.99, dec_noon) + 20);
+		chk("CCIR: M(3000)F2 from the map is in 2.5-3.9", io.m3000(39.74, -104.99, dec_noon) > 2.5 && io.m3000(39.74, -104.99, dec_noon) < 3.9);
 		Drivers ov; ov.foF2_mhz = 6.5; ov.foE_mhz = 2.5; ov.hmF2_km = 280;
 		ParametricIono ioo(ov);
 		chk("foF2 override", ioo.foF2(10, 10, dec_noon) == 6.5);
 		chk("foE override", ioo.foE(10, 10, dec_noon) == 2.5);
 		chk("hmF2 override", ioo.hmF2(10, 10, dec_noon) == 280);
 		Drivers mv; mv.muf3000_mhz = 21; ParametricIono iom(mv);
-		chk("MUF(3000) override -> foF2 = MUF / M(3000)", near(iom.foF2(10, 10, dec_noon), 7.0, 1e-9));
+		chk("MUF(3000) override -> foF2 = MUF / M(3000)", near(iom.foF2(10, 10, dec_noon), 21.0 / iom.m3000(10, 10, dec_noon), 1e-9));
+		Drivers mv3 = mv; mv3.m3000 = 3.0; ParametricIono iom3(mv3);
+		chk("MUF(3000) override with a fixed M(3000) of 3 -> foF2 = 7", near(iom3.foF2(10, 10, dec_noon), 7.0, 1e-9));
 		Drivers es; es.es_random = false; ParametricIono ioe(es);
 		chk("no Es when the field is off", ioe.es_patch(40, -100, jun_noon) == 0);
 		es.foEs_mhz = 8; ParametricIono ioe2(es);
@@ -145,7 +153,9 @@ int main()
 		chk("80 m NVIS at 150 km works by day", lk(3600, mod, kDen, nv, dec_noon).snr_db > 10);
 		chk("80 m NVIS at 150 km works at night at SFI 150", lk(3600, hi, kDen, nv, dec_midnight).snr_db > 10);
 		chk("40 m at 150 km goes long at night (skip)", lk(7100, mod, kDen, nv, dec_midnight).snr_db < -10);
-		chk("20 m at 150 km is in the skip zone by day", lk(14300, hi, kDen, nv, dec_noon).snr_db < -20);
+		// Unusable (well below what SSB or CW needs); with the CCIR maps the noon NVIS MUF is ~11.3 MHz, so
+		// 14.3 MHz is 26 % above it and P.533's above-MUF loss leaves a scatter-level -16 dB.
+		chk("20 m at 150 km is in the skip zone by day", lk(14300, hi, kDen, nv, dec_noon).snr_db < -10);
 		chk("10 m Denver-London closed at night at low SFI", lk(28400, lo, kDen, kLon, dec_midnight).snr_db < -40);
 		chk("10 m Denver-Seattle closed at night at low SFI", lk(28400, lo, kDen, kSea, dec_midnight).snr_db < -40);
 		Link L20 = lk(14300, hi, kDen, kLon, dec_morning);
