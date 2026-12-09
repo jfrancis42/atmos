@@ -340,7 +340,7 @@ Days were sampled across each span, not every day.
 run high by day in winter over the southern and central United States: December 09–16 local, +8–16 % at
 Boulder, +7–12 % at Austin and +4–17 % at Eglin (up to 25 % at Boulder at 17–18), while Wallops Island
 (+1–5 %), Dourbes (−3 to +4 %) and Juliusruh (0 to +8 %, +15 % at 16) are close. For 40 m NVIS at Boulder that
-means the model has the band open at midday on more December days than the ionosonde did (about 57 % against
+means the model has the band open at midday on more December days than the ionosonde did (about 58 % against
 44 % at 12 local). No correction was fitted: it would be a regional patch from three stations, and where an
 ionosonde reports live, the live correction removes the bias near it. A fitted regional correction is
 a candidate follow-up.
