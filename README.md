@@ -207,7 +207,7 @@ A client is a few lines with `include/atmos/client.hpp` (Linux and Windows; lock
 block with one TX block), and it **reconnects by itself** after any disconnect: a frequency change, a band
 restart, the server restarting, the network dropping (back-off 0.5 s doubling to 10 s, jittered; it
 re-registers with the same settings when the server has forgotten the station, and tells the application
-why and on what frequency). `atmos-client` and atmos-radio use it.
+why and on what frequency). `atmos-client` and [atmos-radio](https://github.com/jfrancis42/atmos-radio) use it.
 
 - **[`docs/api.md`](docs/api.md)** — the REST API: every endpoint, the authentication switches, status
   codes, rate limits, and the warnings for the two disruptive endpoints (frequency change, band restart).
