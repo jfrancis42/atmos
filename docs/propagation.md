@@ -327,13 +327,18 @@ archive, autoscaled), sunspot number from SILSO (SN v2, 13-month smoothed):
 | Station | Years | Measurements | `ccir` log-RMS / bias | `parametric` log-RMS / bias |
 |---|---|---|---|---|
 | Boulder BC840 (40°N, 105°W) | 2010–2024 | 352,839 | 0.118 / +0.005 | 0.132 / +0.031 |
-| Dourbes DB049 (50°N, 5°E) | 2014–2024 | 92,621 | 0.096 / +0.007 | 0.192 / −0.053 |
-| Grahamstown GR13L (33°S, 27°E) | 2014–2024 | 44,234 | 0.142 / +0.046 | 0.196 / −0.026 |
+| Austin AU930 (30°N, 98°W) | 2012–2019 | 122,269 | 0.121 / +0.015 | 0.217 / −0.121 |
+| Eglin EG931 (31°N, 87°W) | 2014–2019 | 41,781 | 0.139 / −0.026 | 0.260 / −0.157 |
+| Wallops Island WP937 (38°N, 76°W) | 2012–2019 | 120,057 | 0.152 / −0.048 | 0.226 / −0.113 |
+| Dourbes DB049 (50°N, 5°E) | 2014–2019 | 92,621 | 0.096 / +0.007 | 0.192 / −0.053 |
+| Juliusruh JR055 (55°N, 13°E) | 2014–2019 | 53,537 | 0.104 / +0.014 | 0.190 / +0.010 |
+| Grahamstown GR13L (33°S, 27°E) | 2012–2019 | 82,440 | 0.138 / +0.048 | 0.192 / −0.040 |
 
+Days were sampled across each span, not every day.
 (log-RMS 0.12 ≈ 12 %.) For NVIS the morning matters most: at Boulder in December the maps are right within
 2 % at 07–08 local, where the old hand fit was 30–41 % low (it had 40 m NVIS opening ~1.5 h late). The maps
-run 8–16 % high at Boulder from 09 to 16 local in December, and up to 25 % high at 17–18; Dourbes shows no
-such daytime excess, so no correction was fitted (one tuned to one station would be wrong elsewhere). The
+run 8–16 % high at Boulder from 09 to 16 local in December, and up to 25 % high at 17–18; Dourbes and the other
+stations show no such daytime excess, so no correction was fitted (one tuned to one station would be wrong elsewhere). The
 live corrections exist for exactly this.
 
 **Against VOACAP** (voacapl 0.7.7, same CCIR maps, isotropic antennas, 100 W, residential noise; 3 origins

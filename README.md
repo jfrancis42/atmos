@@ -353,7 +353,7 @@ approximations:
   The clustered crash model's storm parameters are from the literature; only its mains modulation is
   fitted to recordings (none of which has storm static yet).
 - The noise floor uses **approximate** ITU-R P.372 man-made `Fam` coefficients, not the full tables.
-- The ionosphere is **validated for foF2** (ionosondes on three continents) and the path model compared
+- The ionosphere is **validated for foF2** (seven ionosondes on three continents) and the path model compared
   with VOACAP and WSPR; absolute SNRs assume isotropic antennas (docs/propagation.md, "Validation").
 - Fading is **Watterson** (the standard mid-latitude narrowband model); the Doppler-shift, Faraday,
   fade-event and scatter extras are practical approximations.
@@ -416,9 +416,9 @@ Still to do before a standalone public release:
     sunspot number becomes R12, and live ionosondes correct the maps within about 2,000 km of each one, so the
     model follows the ionosphere near wherever the stations are. `--iono-model ccir|ursi|parametric`,
     `--no-iono-live`; the page and `/api/state` (`iono.model`) say which model and which ionosonde. Checked
-    against 15 years of Boulder soundings, Dourbes, Grahamstown, VOACAP and WSPR (docs/propagation.md,
-    "Validation"): foF2 error about 10–14 % against 13–19 % for the old fit, which was 30–40 % low on winter
-    mornings and opened 40 m NVIS about 1.5 h late.
+    against seven ionosondes (Boulder 2010–2024, Austin, Eglin, Wallops Island, Dourbes, Juliusruh,
+    Grahamstown), VOACAP and WSPR (docs/propagation.md, "Validation"): foF2 error 10–15 % against 13–26 % for
+    the old fit, which was 30–40 % low on winter mornings and opened 40 m NVIS about 1.5 h late.
   - **`--state FILE`** saves what the page/API changes (frequency, propagation, clock) atomically and
     restores it at startup over the command line, logging what came from the file. The container uses
     `--state /state/settings.json`.
