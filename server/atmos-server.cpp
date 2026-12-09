@@ -134,6 +134,8 @@ struct Config {
 	std::string web_user, web_password;// HTTP Basic login for the page and the admin API
 	bool web_public_reads = false;     // with a login: the page and GET /api/state stay open
 	std::string station_password;      // non-empty: POST /api/stations needs X-Atmos-Station-Password
+	std::string tx_password;           // non-empty: a station transmits only if it registered with X-Atmos-TX-Password
+	                                   // (or the admin credentials); without it, it is receive-only
 	double station_grace_s = 30;       // a station whose audio WebSocket stays closed this long is removed
 };
 
@@ -191,6 +193,7 @@ struct Client {
 	Station st;
 	bool ptt_only = false;
 	bool interference = true;
+	bool tx_ok = true;                  // may transmit (set at registration from --tx-password, then fixed)
 	std::atomic<bool> dead{false};      // removed
 	std::mutex why_mu;
 	std::string why_dead;
@@ -293,7 +296,7 @@ struct SnapStation {
 	double lat = 0, lon = 0, tx_w = 0, noise_dbm = 0;
 	NoiseFloor::Env noise = NoiseFloor::Residential;
 	Antenna ant;
-	bool keyed = false, connected = false;
+	bool keyed = false, connected = false, tx_ok = true;
 	double since_tx_s = -1;             // real seconds since it last transmitted, -1 = never
 	long underruns = 0, overruns = 0, clipped = 0;
 };
@@ -503,12 +506,19 @@ static bool ct_equal(const std::string &a, const std::string &b)
 // Reads binary audio into each station's TX queue, answers pings, runs the closing handshake, drops
 // connections that misbehave or fall behind. Never blocks on a client.
 // ---------------------------------------------------------------------------------------------------
+// Public positions: other people's stations are shown to 0.1 degree (about 10 km) and distances to 10 km, so a
+// listener cannot read anyone's location (nor trilaterate it from several stations' distances). The exact
+// values stay inside the server for propagation, in its log, and in the station's own and the admin's views.
+static double public_deg(double d) { return std::round(d * 10.0) / 10.0; }
+static double public_km(double km) { return std::round(km / 10.0) * 10.0; }
+
 static Json welcome_event(const Client &c, const Config &cfg, const Shared &sh)
 {
 	return Json::object().set("type", "welcome").set("proto", proto::kVersion).set("server", kVersionString).set("id", c.id).set("call", c.call)
 	    .set("rate", proto::kRate).set("block", cfg.block).set("centre_khz", sh.centre_khz.load()).set("noise_dbfs", cfg.noise_dbfs)
 	    .set("tx_ref_rms", cfg.tx_ref_rms).set("keying", c.ptt_only ? "ptt" : "vox").set("vox_threshold", cfg.vox_threshold)
-	    .set("interference", c.interference && cfg.interference).set("fading", cfg.fading).set("max_stations", cfg.max_stations);
+	    .set("interference", c.interference && cfg.interference).set("fading", cfg.fading).set("max_stations", cfg.max_stations)
+	    .set("tx_allowed", c.tx_ok);
 }
 
 static void detach(Client &c, const std::string &why)
@@ -929,7 +939,7 @@ struct Mixer {
 			SnapStation e;
 			e.id = c.id; e.call = c.call; e.keying = c.ptt_only ? "ptt" : "vox";
 			e.lat = c.st.lat; e.lon = c.st.lon; e.tx_w = c.st.tx_w; e.noise_dbm = c.nb.total_dbm;
-			e.noise = c.st.noise; e.ant = c.st.ant; e.keyed = c.keyed;
+			e.noise = c.st.noise; e.ant = c.st.ant; e.keyed = c.keyed; e.tx_ok = c.tx_ok;
 			e.since_tx_s = c.last_keyed_tick < 0 ? -1.0 : double(tick - c.last_keyed_tick) * tick_s;
 			e.connected = c.connected; e.underruns = c.underruns; e.overruns = c.overruns.load(); e.clipped = c.clipped;
 			s.st.push_back(std::move(e));
@@ -1047,7 +1057,7 @@ struct Mixer {
 			j.set("wx", w);
 		}
 		Json you = Json::object();
-		you.set("id", me.id).set("call", me.call).set("keyed", me.keyed).set("noise_dbm_3k", me.nb.total_dbm).set("noise", noise_name(me.st.noise))
+		you.set("id", me.id).set("call", me.call).set("keyed", me.keyed).set("tx_allowed", me.tx_ok).set("noise_dbm_3k", me.nb.total_dbm).set("noise", noise_name(me.st.noise))
 		   .set("underruns", me.underruns).set("overruns", me.overruns.load()).set("clipped_samples", me.clipped);
 		j.set("you", you);
 		Json arr = Json::array();
@@ -1055,7 +1065,7 @@ struct Mixer {
 			if (kv.first == me.id) continue;
 			const Client &o = *kv.second;
 			Json e = Json::object();
-			e.set("id", o.id).set("call", o.call).set("lat", o.st.lat).set("lon", o.st.lon).set("keyed", o.keyed);
+			e.set("id", o.id).set("call", o.call).set("lat", public_deg(o.st.lat)).set("lon", public_deg(o.st.lon)).set("keyed", o.keyed);
 			auto side = [&](int a, int b) {
 				Json s = Json::object();
 				auto it = pairs.find({a, b});
@@ -1064,7 +1074,7 @@ struct Mixer {
 				s.set("snr_db", L.snr_db > -900 ? L.snr_db : -999.0).set("verdict", L.verdict())
 				 .set("mode", L.best >= 0 ? L.modes[size_t(L.best)].label() : std::string("-")).set("audible", it->second.audible)
 				 .set("taps", int(it->second.ch.prop.paths.size()));
-				e.set("dist_km", L.dist_km);
+				e.set("dist_km", public_km(L.dist_km));
 				return s;
 			};
 			e.set("from", side(o.id, me.id));   // what I hear from them
@@ -1136,7 +1146,8 @@ struct Mixer {
 			c.blocks++;
 			int peak = 0;
 			for (int i = 0; i < B; i++) peak = std::max(peak, std::abs(int(c.txblk[size_t(i)])));
-			const bool loud = !c.ptt_only && peak > cfg.vox_threshold;
+			if (!c.tx_ok) ptt = false;   // receive-only (--tx-password): its keying and audio never reach the air
+			const bool loud = c.tx_ok && !c.ptt_only && peak > cfg.vox_threshold;
 			if (ptt || loud) c.hang = hang_samples; else if (c.hang > 0) c.hang -= B;
 			c.keyed = ptt || loud || c.hang > 0;
 			if (c.keyed) c.last_keyed_tick = tick;
@@ -1449,7 +1460,7 @@ struct Web {
 
 	static Json opt(double v) { return v > 0 ? Json(v) : Json(); }
 
-	Json state()
+	Json state(bool exact)
 	{
 		Snapshot snap;
 		{ std::lock_guard<std::mutex> lk(sh.snap_mu); snap = sh.snap; }
@@ -1464,7 +1475,8 @@ struct Web {
 		Json j = Json::object();
 		j.set("version", ATMOS_VERSION).set("server", kVersionString).set("auth_required", admin_on());
 		j.set("auth", Json::object().set("login", login_on()).set("token", !cfg.web_token.empty())
-		                  .set("reads_need_login", login_on() && !cfg.web_public_reads).set("station_password", !cfg.station_password.empty()));
+		                  .set("reads_need_login", login_on() && !cfg.web_public_reads).set("station_password", !cfg.station_password.empty())
+		                  .set("tx_password", !cfg.tx_password.empty()));
 		const double khz = sh.centre_khz.load();
 		j.set("centre_khz", khz).set("centre_khz_live", true).set("segment_lo_khz", khz - 1.5).set("segment_hi_khz", khz + 1.5);
 		j.set("last_restart", last_restart_json);
@@ -1522,7 +1534,7 @@ struct Web {
 		}
 		const IonoPoint ip = pi.at(rlat, rlon, snap.sim_t);
 		Json io = Json::object();
-		io.set("ref", Json::object().set("lat", rlat).set("lon", rlon).set("what", what));
+		io.set("ref", Json::object().set("lat", exact ? rlat : public_deg(rlat)).set("lon", exact ? rlon : public_deg(rlon)).set("what", what));
 		auto iv = [](double v, double ov) { return Json::object().set("value", v).set("override", ov > 0 ? Json(ov) : Json()); };
 		io.set("foF2", iv(ip.foF2, set.foF2)).set("foE", iv(ip.foE, set.foE)).set("hmF2", iv(ip.hmF2, set.hmF2))
 		  .set("foEs", iv(ip.foEs, set.foEs)).set("muf3000", iv(ip.foF2 * ip.m3000, set.muf3000)).set("m3000", ip.m3000);
@@ -1552,16 +1564,18 @@ struct Web {
 			a.set("type", antenna_name(e.ant.type)).set("height_m", e.ant.height_m);
 			if (e.ant.type == AntennaType::Yagi) a.set("gain_dbi", e.ant.gain_dbi).set("azimuth_deg", e.ant.azimuth_deg);
 			Json o = Json::object();
-			o.set("id", e.id).set("call", e.call).set("lat", e.lat).set("lon", e.lon).set("noise", noise_name(e.noise)).set("antenna", a)
+			o.set("id", e.id).set("call", e.call).set("lat", exact ? e.lat : public_deg(e.lat)).set("lon", exact ? e.lon : public_deg(e.lon))
+			 .set("noise", noise_name(e.noise)).set("antenna", a).set("tx_allowed", e.tx_ok)
 			 .set("tx_w", e.tx_w).set("keying", e.keying).set("keyed", e.keyed).set("last_tx_s", e.since_tx_s >= 0 ? Json(e.since_tx_s) : Json())
 			 .set("noise_dbm_3k", e.noise_dbm).set("foF2", p.foF2).set("muf3000", p.foF2 * p.m3000).set("connected", e.connected);
 			sa.push(o);
 		}
 		j.set("stations", sa);
+		j.set("positions", exact ? "exact" : "public (rounded to 0.1 degree; distances to 10 km)");
 		Json pa = Json::array();
 		for (auto &p : snap.pairs)
 			pa.push(Json::object().set("from", p.tx).set("to", p.rx).set("snr_db", p.snr_db).set("verdict", p.verdict).set("mode", p.mode)
-			            .set("audible", p.audible).set("dist_km", p.dist_km).set("taps", p.taps));
+			            .set("audible", p.audible).set("dist_km", exact ? p.dist_km : public_km(p.dist_km)).set("taps", p.taps));
 		j.set("paths", pa);
 		j.set("stats", Json::object().set("stations", int(snap.st.size())).set("max_stations", cfg.max_stations).set("load", snap.load)
 		                   .set("late_ticks", snap.late).set("uptime_s", wall - started_wall).set("tick", snap.tick));
@@ -1595,6 +1609,9 @@ struct Web {
 		return ct_equal(rq.header("authorization"), "Bearer " + cfg.web_token);
 	}
 	bool admin_ok(const http::Request &rq) const { return !admin_on() || basic_ok(rq) || bearer_ok(rq); }
+	// exact station positions: only for a request that actually presents the admin credentials (with none
+	// configured nobody can, and everyone sees the public, rounded positions)
+	bool exact_ok(const http::Request &rq) const { return admin_on() && (basic_ok(rq) || bearer_ok(rq)); }
 	bool read_ok(const http::Request &rq) const { return !login_on() || cfg.web_public_reads || basic_ok(rq) || bearer_ok(rq); }
 	http::Response unauthorized(const http::Request &rq, bool change)
 	{
@@ -1646,13 +1663,14 @@ struct Web {
 		if (a.type == AntennaType::Yagi) j.set("gain_dbi", a.gain_dbi).set("azimuth_deg", a.azimuth_deg);
 		return j;
 	}
-	Json station_json(Client &c, const Snapshot &snap)
+	Json station_json(Client &c, const Snapshot &snap, bool exact)
 	{
 		Station s; bool ptt, intf;
 		{ std::lock_guard<std::mutex> lk(c.upd_mu); s = c.want_st; ptt = c.want_ptt_only; intf = c.want_interference; }
 		Json j = Json::object();
-		j.set("id", c.id).set("call", c.call).set("lat", s.lat).set("lon", s.lon).set("noise", noise_name(s.noise)).set("antenna", antenna_json(s.ant))
-		 .set("tx_w", s.tx_w).set("keying", ptt ? "ptt" : "vox").set("interference", intf).set("connected", c.connected.load());
+		j.set("id", c.id).set("call", c.call).set("lat", exact ? s.lat : public_deg(s.lat)).set("lon", exact ? s.lon : public_deg(s.lon))
+		 .set("noise", noise_name(s.noise)).set("antenna", antenna_json(s.ant))
+		 .set("tx_w", s.tx_w).set("keying", ptt ? "ptt" : "vox").set("interference", intf).set("connected", c.connected.load()).set("tx_allowed", c.tx_ok);
 		for (auto &e : snap.st) if (e.id == c.id) {
 			j.set("keyed", e.keyed).set("last_tx_s", e.since_tx_s >= 0 ? Json(e.since_tx_s) : Json()).set("noise_dbm_3k", e.noise_dbm);
 			break;
@@ -1673,18 +1691,18 @@ struct Web {
 			w.set("sfi", sh.drv.sfi).set("r12", sh.drv.r12()).set("kp", sh.drv.kp).set("sporadic_e", sh.drv.es_random);
 			j.set("wx", w);
 		}
-		j.set("you", Json::object().set("id", me->id).set("call", me->call).set("keyed", me->keyed).set("noise_dbm_3k", me->noise_dbm)
+		j.set("you", Json::object().set("id", me->id).set("call", me->call).set("keyed", me->keyed).set("tx_allowed", me->tx_ok).set("noise_dbm_3k", me->noise_dbm)
 		                 .set("noise", noise_name(me->noise)).set("underruns", me->underruns).set("overruns", me->overruns).set("clipped_samples", me->clipped));
 		Json arr = Json::array();
 		for (auto &o : snap.st) {
 			if (o.id == id) continue;
 			Json e = Json::object();
-			e.set("id", o.id).set("call", o.call).set("lat", o.lat).set("lon", o.lon).set("keyed", o.keyed);
+			e.set("id", o.id).set("call", o.call).set("lat", public_deg(o.lat)).set("lon", public_deg(o.lon)).set("keyed", o.keyed);
 			auto side = [&](int a, int b) {
 				Json sd = Json::object();
 				for (auto &p : snap.pairs) if (p.tx == a && p.rx == b) {
 					sd.set("snr_db", p.snr_db).set("verdict", p.verdict).set("mode", p.mode).set("audible", p.audible).set("taps", p.taps);
-					e.set("dist_km", p.dist_km);
+					e.set("dist_km", public_km(p.dist_km));
 				}
 				return sd;
 			};
@@ -1706,7 +1724,15 @@ struct Web {
 		StationFields f;
 		std::string err;
 		if (!parse_station(j, f, false, err)) return error(400, err);
+		// --tx-password: without it the station may listen but not transmit; a wrong one is refused outright
+		bool tx_ok = true;
+		if (!cfg.tx_password.empty()) {
+			const std::string &tp = rq.header("x-atmos-tx-password");
+			if (!tp.empty() && !ct_equal(tp, cfg.tx_password)) return error(401, "wrong transmit password (X-Atmos-TX-Password); leave it out to register receive-only");
+			tx_ok = (!tp.empty() && ct_equal(tp, cfg.tx_password)) || basic_ok(rq) || bearer_ok(rq);
+		}
 		auto c = std::make_shared<Client>();
+		c->tx_ok = tx_ok;
 		c->call = f.call; c->st = f.st; c->ptt_only = f.ptt_only; c->interference = f.interference && cfg.interference;
 		c->want_st = f.st; c->want_ptt_only = f.ptt_only; c->want_interference = f.interference;
 		c->token = random_token();
@@ -1726,13 +1752,14 @@ struct Web {
 			c->id = sh.next_id++;
 			sh.registry.push_back(c);
 		}
-		logf("station %d %s registered from %s: %.4f,%.4f noise %s, %.0f W, %s keying%s", c->id, c->call.c_str(), rq.peer.c_str(), f.st.lat, f.st.lon,
-		     noise_name(f.st.noise), f.st.tx_w, f.ptt_only ? "ptt" : "vox", c->interference ? "" : ", no site interference");
+		logf("station %d %s registered from %s: %.4f,%.4f noise %s, %.0f W, %s keying%s%s", c->id, c->call.c_str(), rq.peer.c_str(), f.st.lat, f.st.lon,
+		     noise_name(f.st.noise), f.st.tx_w, f.ptt_only ? "ptt" : "vox", c->interference ? "" : ", no site interference",
+		     c->tx_ok ? "" : ", RECEIVE ONLY (no transmit password)");
 		Json r = welcome_event(*c, cfg, sh);
 		r.obj.erase(r.obj.begin());   // drop "type": this is the registration answer, not an event
 		const std::string path = "/ws/stations/" + std::to_string(c->id);
 		r.set("token", c->token).set("ws_url", path + "?token=" + c->token).set("ws_path", path).set("grace_s", cfg.station_grace_s)
-		 .set("station", station_json(*c, snapshot()));
+		 .set("station", station_json(*c, snapshot(), true));
 		http::Response resp = json(201, r);
 		resp.headers.push_back({"Location", "/api/stations/" + std::to_string(c->id)});
 		return resp;
@@ -1746,7 +1773,7 @@ struct Web {
 		if (rq.method == "GET" || rq.method == "HEAD") {
 			if (!own && !read_ok(rq)) return unauthorized(rq, false);
 			const Snapshot snap = snapshot();
-			Json j = station_json(*c, snap);
+			Json j = station_json(*c, snap, own || admin);
 			j.set("centre_khz", sh.centre_khz.load()).set("status", status_json(snap, id));
 			return json(200, j);
 		}
@@ -1764,7 +1791,7 @@ struct Web {
 				c->want_st = f.st; c->want_ptt_only = f.ptt_only; c->want_interference = f.interference;
 				c->upd_pending = true;
 			}
-			return json(200, station_json(*c, snapshot()));
+			return json(200, station_json(*c, snapshot(), true));
 		}
 		if (rq.method == "DELETE") {
 			if (!own && !admin) return error(401, "deleting a station needs its token (X-Atmos-Station-Token) or the server's admin credentials");
@@ -1787,7 +1814,8 @@ struct Web {
 		{ std::lock_guard<std::mutex> lk(sh.reg_mu); for (auto &c : sh.registry) if (!c->dead) all.push_back(c); }
 		const Snapshot snap = snapshot();
 		Json a = Json::array();
-		for (auto &c : all) a.push(station_json(*c, snap));
+		const bool exact = exact_ok(rq);
+		for (auto &c : all) a.push(station_json(*c, snap, exact));
 		return json(200, Json::object().set("centre_khz", sh.centre_khz.load()).set("max_stations", cfg.max_stations).set("stations", a));
 	}
 
@@ -1924,7 +1952,7 @@ struct Web {
 			while (sh.clk_done.load() < req && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			save_clock();
 		}
-		return json(200, state());
+		return json(200, state(exact_ok(rq)));
 	}
 
 	http::Response post_refresh(const http::Request &rq)
@@ -1947,7 +1975,7 @@ struct Web {
 		}
 		sh.wx_cv.notify_all();
 		save_propagation();
-		Json st = state();
+		Json st = state(exact_ok(rq));
 		st.set("forced", force);
 		return json(202, st);
 	}
@@ -1974,7 +2002,7 @@ struct Web {
 		}
 		if (frequency && !has_khz) return error(400, "khz is required (1000-30000)");
 		if (frequency && std::fabs(khz - cur) < 0.05) {
-			Json st = state(); st.set("changed", false).set("disconnected", 0);
+			Json st = state(exact_ok(rq)); st.set("changed", false).set("disconnected", 0);
 			return json(200, st);   // already there: nobody is disconnected (use /api/restart to restart anyway)
 		}
 		const std::vector<std::string> calls = on_air();
@@ -2015,7 +2043,7 @@ struct Web {
 		if (frequency) sh.state.put("frequency", Json::object().set("centre_khz", khz));
 		last_restart_json = Json::object().set("utc", utc_string(wall_utc())).set("reason", reason).set("from_khz", cur).set("centre_khz", khz)
 		                        .set("disconnected", dropped);
-		Json st = state();
+		Json st = state(exact_ok(rq));
 		st.set("changed", true).set("disconnected", dropped);
 		return json(200, st);
 	}
@@ -2065,7 +2093,7 @@ struct Web {
 		if (rq.path == "/api/state") {
 			if (!get) return only("GET, HEAD");
 			if (!read_ok(rq)) return unauthorized(rq, false);
-			return json(200, state());
+			return json(200, state(exact_ok(rq)));
 		}
 		if (admin_path) {
 			if (rq.method != "POST") return only("POST");
@@ -2226,6 +2254,9 @@ static void usage()
 	    "                        with only a token, reads stay open and changes need it.\n"
 	    "  --station-password P  registering a station needs \"X-Atmos-Station-Password: P\" (also\n"
 	    "                        $ATMOS_STATION_PASSWORD). A station's own requests use its session token.\n"
+	    "  --tx-password P       anyone may register and listen, but a station transmits only if it\n"
+	    "                        registered with \"X-Atmos-TX-Password: P\" (or the admin login/token);\n"
+	    "                        without it, it is receive-only (also $ATMOS_TX_PASSWORD)\n"
 	    "  --no-web              no web page and no admin API (the station endpoints stay)\n"
 	    "  --state FILE          save what the web page / API changes (frequency, space weather, ionosphere,\n"
 	    "                        sporadic E, clock) to FILE and restore it at startup, OVER the command line's\n"
@@ -2290,6 +2321,7 @@ int main(int argc, char **argv)
 		else if (a == "--web-password-file") web_password_file = need(i);
 		else if (a == "--web-public-reads") cfg.web_public_reads = true;
 		else if (a == "--station-password") cfg.station_password = need(i);
+		else if (a == "--tx-password") cfg.tx_password = need(i);
 		else if (a == "--station-grace") cfg.station_grace_s = std::atof(need(i));
 		else if (a == "--no-web") cfg.web = false;
 		else if (a == "--state") state_path = need(i);
@@ -2321,6 +2353,7 @@ int main(int argc, char **argv)
 	env("ATMOS_WEB_USER", cfg.web_user);
 	env("ATMOS_WEB_PASSWORD", cfg.web_password);
 	env("ATMOS_STATION_PASSWORD", cfg.station_password);
+	env("ATMOS_TX_PASSWORD", cfg.tx_password);
 	if (!web_password_file.empty()) {
 		std::string pw;
 		if (!atmos::swpc::read_file(web_password_file, pw)) { std::fprintf(stderr, "atmos-server: cannot read --web-password-file %s\n", web_password_file.c_str()); return 2; }
@@ -2378,7 +2411,8 @@ int main(int argc, char **argv)
 	     kVersionString, cfg.khz, utc_string(cfg.start_utc).c_str(), cfg.compress, cfg.max_stations, cfg.threads + 1, cfg.block, cfg.noise_dbfs,
 	     cfg.fading ? "on" : "off", cfg.bind.c_str(), port);
 	logf("stations: POST http://%s:%d/api/stations, audio on ws://%s:%d/ws/stations/{id} (%s; a station with no audio connection for %g s is removed)",
-	     cfg.bind.c_str(), port, cfg.bind.c_str(), port, cfg.station_password.empty() ? "registration open" : "registration needs the station password",
+	     cfg.bind.c_str(), port, cfg.bind.c_str(), port, cfg.station_password.empty() ? (cfg.tx_password.empty() ? "registration open" : "registration open; transmitting needs the TX password")
+	                                                          : "registration needs the station password",
 	     cfg.station_grace_s);
 	if (cfg.web) {
 		std::string a;

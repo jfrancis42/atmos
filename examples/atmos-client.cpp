@@ -73,6 +73,8 @@ static void usage()
 	    "  --host H --port N     the same as --server H:N\n"
 	    "  --no-reconnect        exit when the connection drops (default: reconnect, also after a frequency change)\n"
 	    "  --station-password P  a server run with --station-password (default $ATMOS_STATION_PASSWORD)\n"
+	    "  --tx-password P       a server run with --tx-password: needed to transmit there; without it the\n"
+	    "                        station is receive-only (default $ATMOS_TX_PASSWORD)\n"
 	    "  --noise CAT           business|residential|rural|quiet (default residential)\n"
 	    "  --antenna TYPE[,H]    isotropic|dipole|vertical|yagi|loop, optional height in m (default: server's dipole at 10 m)\n"
 	    "  --tx-w W              transmitter power (default 100)\n"
@@ -96,6 +98,7 @@ int main(int argc, char **argv)
 	int port = atmos::proto::kDefaultPort;
 	bool reconnect = true;
 	std::string station_pw = std::getenv("ATMOS_STATION_PASSWORD") ? std::getenv("ATMOS_STATION_PASSWORD") : "";
+	std::string tx_pw = std::getenv("ATMOS_TX_PASSWORD") ? std::getenv("ATMOS_TX_PASSWORD") : "";
 	atmos::Registration reg;
 	double duration = 10, tone = 0, tone_rms = 5657, tx_at = 2, tx_len = 3;
 	bool show_status = false, have_lat = false, have_lon = false, to_stdout = false;
@@ -106,6 +109,7 @@ int main(int argc, char **argv)
 		else if (a == "--server") server = need(i);
 		else if (a == "--no-reconnect") reconnect = false;
 		else if (a == "--station-password") station_pw = need(i);
+		else if (a == "--tx-password") tx_pw = need(i);
 		else if (a == "--port") port = std::atoi(need(i));
 		else if (a == "--call") reg.call = need(i);
 		else if (a == "--lat") { reg.lat = std::atof(need(i)); have_lat = true; }
@@ -146,11 +150,13 @@ int main(int argc, char **argv)
 	atmos::Client cl;
 	cl.set_reconnect(reconnect);
 	cl.set_station_password(station_pw);
+	cl.set_tx_password(tx_pw);
 	cl.on_event = [&](const atmos::Client::Event &e) { std::fprintf(stderr, "atmos-client: %s: %s\n", reg.call.c_str(), e.message.c_str()); };
 	std::string err;
 	if (server.empty()) server = (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" + std::to_string(port);
 	if (!cl.connect(server, reg, err)) { std::fprintf(stderr, "atmos-client: %s\n", err.c_str()); return 1; }
-	std::fprintf(stderr, "atmos-client: %s registered as id %d, block %d, %.1f kHz\n", reg.call.c_str(), cl.id(), cl.block(), cl.centre_khz());
+	std::fprintf(stderr, "atmos-client: %s registered as id %d, block %d, %.1f kHz%s\n", reg.call.c_str(), cl.id(), cl.block(), cl.centre_khz(),
+	             cl.tx_allowed() ? "" : " (RECEIVE ONLY: this server needs --tx-password to transmit)");
 	const long total = duration > 0 ? long(duration * 9600) : -1, tx_start = long(tx_at * 9600);   // --duration 0: until killed
 	FILE *status_out = to_stdout ? stderr : stdout;   // stdout carries the audio then
 	std::vector<int16_t> rx, tx, rec;

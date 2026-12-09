@@ -257,6 +257,10 @@ public:
 
 	void set_reconnect(bool on) { reconnect_ = on; }
 	void set_station_password(const std::string &p) { station_password_ = p; }   // a server run with --station-password
+	void set_tx_password(const std::string &p) { tx_password_ = p; }             // a server run with --tx-password (else receive-only there)
+	// false when the server registered this station receive-only (it runs with --tx-password, and none or no
+	// login was sent): keying and audio are ignored. True with servers older than 2.0.2 (they do not say).
+	bool tx_allowed() const { return welcome_["tx_allowed"].bool_or(true); }
 
 	// Register and open the audio connection. False (err) if the server cannot be reached or refuses the
 	// station; no retry here (the caller decides): reconnecting is for connections that were up.
@@ -364,7 +368,7 @@ private:
 	std::string host_;
 	int port_ = proto::kDefaultPort, timeout_s_ = 10;
 	Registration reg_;
-	std::string station_password_;
+	std::string station_password_, tx_password_;
 	std::mutex fd_mu_;
 	sock::handle fd_ = sock::kInvalid;
 	ws::Parser parser_{false};
@@ -406,8 +410,10 @@ private:
 	}
 	std::vector<std::pair<std::string, std::string>> reg_headers() const
 	{
-		if (station_password_.empty()) return {};
-		return {{"X-Atmos-Station-Password", station_password_}};
+		std::vector<std::pair<std::string, std::string>> h;
+		if (!station_password_.empty()) h.push_back({"X-Atmos-Station-Password", station_password_});
+		if (!tx_password_.empty()) h.push_back({"X-Atmos-TX-Password", tx_password_});
+		return h;
 	}
 	bool do_register(std::string &err)
 	{
