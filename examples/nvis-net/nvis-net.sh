@@ -18,7 +18,7 @@
 #   ./nvis-net.sh --at 08:00               in winter, 40 m NVIS opens around 09:00: expect static
 #   ./nvis-net.sh --record net.wav         to a WAV instead of the speakers (no sound card or window)
 #   ./nvis-net.sh --audio-out "USB"        your radio's speaker/microphone devices (atmos-radio --list-audio)
-#   ./nvis-net.sh --station-loss 25        more static (default 20 dB; less = cleaner, 0 = the bare model)
+#   ./nvis-net.sh --station-loss 20        more static, like a quiet rural station (default 15 dB; 0 = the bare model)
 #   ./nvis-net.sh --no-radio               don't use atmos-radio: atmos-client and listen.sh
 #   ./nvis-net.sh --no-listen              no listener: connect your own client to 127.0.0.1:7374
 #   ./nvis-net.sh --install-piper          set up Piper voices (python3 venv + an 80 MB model), then run

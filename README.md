@@ -104,6 +104,11 @@ sign and town, so you can hear what each place, power and antenna sounds like. T
 time you choose, with live space weather; at 08:00 in December you hear mostly static, at 10:00 the net
 comes through. The stations and their lines are a text file, so you can write your own net.
 
+**Watch and listen:** the whole net, recorded from atmos-radio's window, is on YouTube:
+[https://youtu.be/DsgOADysITE](https://youtu.be/DsgOADysITE) (12 minutes; signal levels at `--station-loss 15`).
+
+[![The NVIS net in atmos-radio: W0PKR in Parker on the waterfall, S8 at the Franktown listener](docs/images/nvis-net-video.jpg)](https://youtu.be/DsgOADysITE)
+
 ```
 cd examples/nvis-net && ./nvis-net.sh            # 13 minutes, to your speakers
 ./nvis-net.sh --record net.wav                   # or to a WAV file
@@ -344,6 +349,8 @@ container models 14300 kHz as it is right now (`--now`) and saves page/API chang
 `/state/settings.json`; give other server options after the image name to change that.
 
 ### Demo: a simulated 40 m NVIS net, with voices (`examples/nvis-net/`)
+
+A recording of the whole net: [https://youtu.be/DsgOADysITE](https://youtu.be/DsgOADysITE).
 
 `examples/nvis-net/nvis-net.sh` runs a whole amateur radio net on a private atmos server and lets you
 listen to it. Nine made-up stations around Douglas County, Colorado, check in to a Tuesday-morning 40 m
