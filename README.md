@@ -88,8 +88,9 @@ atmos-radio --call W0AAA --lat 39.74 --lon -104.99 --mode lsb    # Denver
 atmos-radio --call W0BBB --lat 38.83 --lon -104.82 --mode lsb    # Colorado Springs
 ```
 
-Hold the space bar on one and talk; the other hears you through the simulated path. Across a LAN, give
-each radio `--server HOST` (port 8080). Uses: SSB and CW practice without a licence or an antenna, nets
+Hold the space bar on one and talk; the other hears you through the simulated path. On another machine,
+give each radio `--server HOST`: it tries https (443) first, then plain http on 80 and 8080, and warns when
+the link is not encrypted. Uses: SSB and CW practice without a licence or an antenna, nets
 and emergency-communications drills under conditions you choose, and hearing what distance, time of day
 or solar conditions do to a signal. A digital modem on the same server shares the frequency with the
 voice stations.
@@ -305,8 +306,18 @@ cd server && make && cd ../examples && make atmos-client
 ../server/atmos-server --utc "2026-12-06 18:00" --sfi 120 --kp 2   # or by hand
 ./atmos-client --call W0AAA --lat 39.74 --lon -104.99 --tone 1000 --tx-at 2 --tx-len 3 --duration 8
 ./atmos-client --call K0BBB --lat 39.1 --lon -94.58 --record kc.wav --duration 8 --status
-./atmos-client --server ws://atmos.example.org:8080 ...          # another machine
+./atmos-client --server atmos.example.org ...        # another machine: https, else http (warns)
 ```
+
+**Server addresses and https.** `--server host` tries `https://host` (443), then `http://host` (80), then
+`http://host:8080`; `host:port` tries https then http on that port; `https://...` or `http://...` only that.
+Certificates are checked (chain and host name), and a certificate that fails is an error, never a reason
+to fall back to http; `--ca-file FILE` trusts a private CA, `--insecure` skips the check (with a warning).
+Ending up on plain http to another machine prints a WARNING: the station token and passwords then cross
+the network unencrypted. The server itself speaks plain HTTP: put nginx (or another TLS proxy) in front for
+https. Details and an nginx configuration: `docs/api.md`, "Clients: server addresses, https and the
+fallback to http". Building `atmos-client` (and anything using the client library) needs OpenSSL's headers
+(`libssl-dev`) on Linux; `make NO_TLS=1` builds it without https.
 
 A client is a few lines with `include/atmos/client.hpp` (Linux and Windows; lockstep: answer each 20 ms RX
 block with one TX block), and it **reconnects by itself** after any disconnect: a frequency change, a band
@@ -340,8 +351,9 @@ admin API, which by default also covers reads (`--web-public-reads` to open them
 (`$ATMOS_WEB_TOKEN`), an admin token for scripts; `--station-password` (`$ATMOS_STATION_PASSWORD`) to
 restrict who can register; `--tx-password` (`$ATMOS_TX_PASSWORD`) so that anyone may listen but only stations
 with the password may transmit. Anyone without the admin login sees other stations' positions rounded to about
-10 km. It is plain HTTP: passwords and tokens cross the network readable, so put a TLS proxy in front before
-exposing the port beyond a trusted LAN (`docs/server.md`, "Behind nginx with TLS", with `--trusted-proxy`).
+10 km. The server is plain HTTP: passwords and tokens cross the network readable, so put a TLS proxy in front
+before exposing the port beyond a trusted LAN (`docs/server.md`, "Behind nginx with TLS", with
+`--trusted-proxy`); the clients then use https.
 
 A `Containerfile` in the repository root builds the server into an image (`podman build -t atmos-server
 -f Containerfile .`; `podman run -d -p 8080:8080 -v atmos-state:/state atmos-server`). By default the
@@ -379,7 +391,8 @@ cd examples/nvis-net
 - **Without atmos-radio** (or `--no-radio`) the listener is `listen.sh`, a receive-only station (call
   `N0CALL`) that plays the raw band through PipeWire, PulseAudio or ALSA, with a simple AGC (`atmos-client
   --agc`). It also works on its own against any atmos server:
-  `./listen.sh --host atmos.example.org --port 8080 --lat 39.74 --lon -104.99 --noise business`.
+  `./listen.sh --server atmos.example.org --lat 39.74 --lon -104.99 --noise business` (https first, then
+  plain http with a warning; `--host H --port N` is plain http to exactly that port).
 - **Your own net:** the stations and the script are a text file (`douglas-county.net`: one `STATION|...`
   line per station, then one line per transmission). Pass yours with `--net FILE`.
 - **The voices** are band-limited to 300–2700 Hz and compressed, like SSB audio. With atmos-radio each one
@@ -392,7 +405,7 @@ Packages it needs (Debian/Ubuntu names; Arch and Fedora names are similar):
 
 | Package | For |
 |---|---|
-| `g++`, `make` | building `atmos-server` and `atmos-client` on the first run |
+| `g++`, `make` | building `atmos-server` and `atmos-client` on the first run (`libssl-dev` for https in atmos-client; without it the scripts build it without https, which this demo's local server does not need) |
 | `libcurl4-openssl-dev` | live space weather (optional: without it the server builds with `NO_CURL=1` and uses defaults) |
 | `sox` | preparing the voices; recording with `--record` |
 | `espeak-ng` | the voices, or instead `python3` with `python3-venv` for Piper (`--install-piper`) |
@@ -526,6 +539,13 @@ Still to do before a standalone public release:
   (`--station-loss`: the +8 to +11 dB offset measured against ~150 million WSPR spots, real feedlines, grounds
   and antennas against ideal ones, raised by ear; `--station-loss 20` matches a quiet rural station), so strong stations carry audible static under the voice. `atmos-client --agc`, a
   receiver AGC; the net demo's `listen.sh` uses it (without it the static between overs was inaudible).
+  **Clients speak https/wss:** `--server host` tries `https://host` (443), then plain
+  `http://host` (80) and `http://host:8080`, and warns when it ends up on plain http; certificates are
+  checked and a bad one is a hard error (no fallback); `--ca-file`, `--insecure`, `$ATMOS_CA_BUNDLE`.
+  Same rules in atmos-client, the client library (new `include/atmos/net.hpp`: OpenSSL on Linux, link
+  `-lssl -lcrypto`; Schannel on Windows, `-lsecur32 -lcrypt32`; `-DATMOS_NO_TLS` without), atmos-radio
+  and the Python examples. `http://host` now means port 80 (as in a browser), not 8080. nginx
+  configuration in `docs/api.md`. New `tests/client_test.cpp` (address rules and probe order).
 - **2.0.1 (2026-12-09)** — Packaging: an **AppImage** of the server and its tools beside the `.deb`
   (`packaging/build-appimage.sh`; subcommands `client`, `proptable`, `nvis-net`, `listen`, `examples`).
   atmos-server's live fetches (SWPC, KC2G) honour **`ATMOS_CA_BUNDLE`** or **`SSL_CERT_FILE`** as the CA

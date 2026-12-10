@@ -8,16 +8,19 @@
 #
 #   ./listen.sh                                  N0CALL in Franktown, Colorado, on 127.0.0.1:7374
 #   ./listen.sh --lat 39.74 --lon -104.99 --noise business --host atmos.example.org --port 8080
+#   ./listen.sh --server atmos.example.org        https first, then plain http (warns), as atmos-client does
 #   ./listen.sh --record net.wav                 to a file instead of the speakers (Ctrl-C ends it)
 #
 # Options: --call CALL (default N0CALL)  --lat D --lon D (default 39.39 -104.75)
 #          --noise business|residential|rural|quiet (default rural)  --antenna TYPE[,H] (default dipole,10)
-#          --host H --port N (default 127.0.0.1 7374)  --duration S (default 0 = until stopped)
+#          --host H --port N (default 127.0.0.1 7374: plain http to exactly that port)
+#          --server ADDR (host, host:port, https://... or http://...: atmos-client --help) [--ca-file F] [--insecure]
+#          --duration S (default 0 = until stopped)
 #          --record FILE.wav (no sound card needed; needs sox)  --player CMD (default: pw-play, paplay or aplay)
 #
 # It reconnects by itself if the connection drops (also after a frequency change on the server).
 #
-# Needs: atmos-client (built from ../ on first run: g++, make) and, to play live, one of pw-play
+# Needs: atmos-client (built from ../ on first run: g++, make, and libssl-dev for https servers) and, to play live, one of pw-play
 # (PipeWire), paplay (PulseAudio) or aplay (ALSA, alsa-utils).
 
 set -u
@@ -27,6 +30,7 @@ CLIENT=$ROOT/examples/atmos-client
 [ -f "$ROOT/examples/Makefile" ] || CLIENT=$(command -v atmos-client || echo "$CLIENT")   # installed from the .deb
 
 CALL=N0CALL LAT=39.39 LON=-104.75 NOISE=rural ANTENNA=dipole,10 HOST=127.0.0.1 PORT=7374 DURATION=0 RECORD= PLAYER=
+SERVER= TLS=()
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--call) CALL=$2; shift ;;
@@ -36,10 +40,13 @@ while [ $# -gt 0 ]; do
 	--antenna) ANTENNA=$2; shift ;;
 	--host) HOST=$2; shift ;;
 	--port) PORT=$2; shift ;;
+	--server) SERVER=$2; shift ;;
+	--ca-file) TLS+=(--ca-file "$2"); shift ;;
+	--insecure) TLS+=(--insecure) ;;
 	--duration) DURATION=$2; shift ;;
 	--record) RECORD=$2; shift ;;
 	--player) PLAYER=$2; shift ;;
-	-h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+	-h|--help) sed -n '2,22p' "$0"; exit 0 ;;
 	*) echo "listen.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
 	esac
 	shift
@@ -47,10 +54,12 @@ done
 
 if [ ! -x "$CLIENT" ]; then
 	echo "listen.sh: building atmos-client..." >&2
-	make -s -C "$ROOT/examples" atmos-client >&2 || { echo "listen.sh: cannot build atmos-client (needs g++ and make)" >&2; exit 1; }
+	make -s -C "$ROOT/examples" atmos-client >&2 2>/dev/null || { echo "listen.sh: no OpenSSL (libssl-dev): building atmos-client without https" >&2; make -s -C "$ROOT/examples" atmos-client NO_TLS=1 >&2; } ||
+		{ echo "listen.sh: cannot build atmos-client (needs g++ and make)" >&2; exit 1; }
 fi
 
-STATION=(--host "$HOST" --port "$PORT" --call "$CALL" --lat "$LAT" --lon "$LON" --noise "$NOISE" --antenna "$ANTENNA" --duration "$DURATION")
+if [ -n "$SERVER" ]; then WHERE=(--server "$SERVER"); else WHERE=(--host "$HOST" --port "$PORT"); fi
+STATION=("${WHERE[@]}" "${TLS[@]}" --call "$CALL" --lat "$LAT" --lon "$LON" --noise "$NOISE" --antenna "$ANTENNA" --duration "$DURATION")
 
 if [ -n "$RECORD" ]; then
 	command -v sox >/dev/null || { echo "listen.sh: --record needs sox" >&2; exit 1; }
@@ -62,7 +71,7 @@ elif command -v paplay >/dev/null; then SINK=(paplay --raw --rate=9600 --channel
 elif command -v aplay >/dev/null; then SINK=(aplay -q -t raw -f S16_LE -r 9600 -c 1)
 else echo "listen.sh: no audio player found: install pipewire (pw-play), pulseaudio-utils (paplay) or alsa-utils (aplay), or use --record" >&2; exit 1
 fi
-echo "listen.sh: $CALL at $LAT, $LON listening on $HOST:$PORT${RECORD:+, recording to $RECORD} (Ctrl-C to stop)" >&2
+echo "listen.sh: $CALL at $LAT, $LON listening on ${SERVER:-$HOST:$PORT}${RECORD:+, recording to $RECORD} (Ctrl-C to stop)" >&2
 
 # The client feeds the player (or sox) through a FIFO, so stopping this script stops only the client:
 # the player drains and sox finishes the WAV header.

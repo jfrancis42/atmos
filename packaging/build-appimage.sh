@@ -28,7 +28,7 @@ if [ -n "${APPIMAGE_RUNTIME:-}" ]; then cp "$APPIMAGE_RUNTIME" "$tools/runtime";
 chmod +x "$tools"/*
 "$PODMAN" run --rm --platform linux/$DEB_ARCH -e VER="$ver" -e DEB_ARCH="$DEB_ARCH" -e AI_ARCH="$AI_ARCH" -v "$here:/src/atmos" -v "$tools:/tools:ro" docker.io/library/ubuntu:22.04 bash -euo pipefail -c '
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq build-essential libcurl4-openssl-dev file squashfs-tools python3 >/dev/null
+apt-get update -qq && apt-get install -y -qq build-essential libcurl4-openssl-dev libssl-dev file squashfs-tools python3 >/dev/null
 # linuxdeploy and appimagetool are AppImages; unpack them (squashfs after the ELF runtime) and run the unpacked
 # copies: under qemu-user-static an AppImage does not start (its "AI" marker in the ELF header defeats binfmt).
 xai() { off=$(python3 -c "import sys,struct; h=open(sys.argv[1],\"rb\").read(64); print(struct.unpack(\"<Q\",h[40:48])[0]+struct.unpack(\"<H\",h[58:60])[0]*struct.unpack(\"<H\",h[60:62])[0])" "$1"); unsquashfs -q -n -o "$off" -d "$2" "$1" >/dev/null; }

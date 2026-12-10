@@ -29,7 +29,8 @@
 #
 # atmos-radio: https://github.com/jfrancis42/atmos-radio (a .deb or AppImage on its releases page).
 # Needs: bash, g++ and make (builds atmos-server and atmos-client on first run; libcurl development
-# files for live space weather, else it builds without them), sox, and a voice: Piper (--install-piper,
+# files for live space weather, else it builds without them; libssl-dev for https in atmos-client, else
+# it builds without: this demo's own server is plain http on 127.0.0.1), sox, and a voice: Piper (--install-piper,
 # needs python3 with venv) or espeak-ng. To play live: pw-play, paplay or aplay. See the README.
 
 set -u
@@ -91,7 +92,8 @@ if [ ! -x "$SERVER_BIN" ]; then
 fi
 if [ ! -x "$CLIENT_BIN" ]; then
 	echo "Building atmos-client..."
-	make -s -C "$ROOT/examples" atmos-client || { echo "nvis-net.sh: cannot build atmos-client" >&2; exit 1; }
+	make -s -C "$ROOT/examples" atmos-client 2>/dev/null || { echo "  (no OpenSSL: building atmos-client without https)"; make -s -C "$ROOT/examples" atmos-client NO_TLS=1; } ||
+		{ echo "nvis-net.sh: cannot build atmos-client" >&2; exit 1; }
 fi
 
 # ---------------------------------------------------------------- voices
